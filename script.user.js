@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X - Default All + Legacy Media
 // @namespace    x-profile-media-control.pub
-// @version      3.1.1
+// @version      3.1.2
 // @author       bbb
 // @description  Default profile to All, restore legacy mixed Media, add Media/Likes shortcut buttons, SPA navigation
 // @match        https://x.com/*
@@ -4273,6 +4273,69 @@
         );
     }
 
+    const ORIGINALS_TIMELINE_OPERATION_ID =
+        '0L_XictlTdXhxJyxhMDxQA';
+
+    function isRepliesProfileTimelineRequest(url) {
+        return String(url || '')
+            .includes('UserTweetsAndReplies');
+    }
+
+    function shouldAddStandaloneMentionsToReplies(url) {
+        if (!isRepliesProfileTimelineRequest(url)) {
+            return false;
+        }
+
+        if (!/^\/[A-Za-z0-9_]{1,15}\/with_replies\/?$/.test(
+            location.pathname
+        )) {
+            return false;
+        }
+
+        try {
+            const requestUrl = new URL(url, location.origin);
+            const variables = JSON.parse(
+                requestUrl.searchParams.get('variables') || '{}'
+            );
+            return Boolean(variables.userId) && !variables.cursor;
+        }
+        catch (e) {
+            return false;
+        }
+    }
+
+    function buildOriginalsTimelineUrl(repliesUrl) {
+        try {
+            const url = new URL(repliesUrl, location.origin);
+            const variables = JSON.parse(
+                url.searchParams.get('variables') || '{}'
+            );
+
+            if (!variables.userId) return '';
+
+            url.pathname =
+                '/i/api/graphql/' +
+                ORIGINALS_TIMELINE_OPERATION_ID +
+                '/UserOriginalsTimeline';
+
+            url.searchParams.set(
+                'variables',
+                JSON.stringify({
+                    userId: String(variables.userId),
+                    count: 20,
+                    includePromotedContent: true,
+                    withQuickPromoteEligibilityTweetFields: true,
+                    withVoice: true
+                })
+            );
+
+            return url.toString();
+        }
+        catch (e) {
+            return '';
+        }
+    }
+
     function isProfileMetadataRequest(url) {
         return String(url || '').includes('UserByScreenName');
     }
@@ -4320,7 +4383,7 @@
 
         return url.includes('/graphql/') && (
             /timeline/i.test(url) ||
-            /\/(?:UserTweets|UserTweetsAndReplies|TweetDetail)(?:\?|$)/
+            /\/(?:UserTweets|UserTweetsAndReplies|UserOriginalsTimeline|TweetDetail)(?:\?|$)/
                 .test(url)
         );
     }
@@ -4528,6 +4591,219 @@
             : content.itemContent
                 ? [content.itemContent]
                 : [];
+    }
+
+    function getProfileTimelineInstructions(json) {
+        const instructions =
+            json
+                ?.data
+                ?.user
+                ?.result
+                ?.timeline
+                ?.timeline
+                ?.instructions ||
+            json
+                ?.data
+                ?.user_result_by_screen_name
+                ?.result
+                ?.profile_with_replies_timeline_v2
+                ?.timeline
+                ?.instructions;
+
+        return Array.isArray(instructions)
+            ? instructions
+            : [];
+    }
+
+    function getTimelineEntryTweetIds(entry) {
+        const ids = [];
+
+        for (const itemContent of
+            getTimelineEntryItemContents(entry)) {
+            const tweet = getTimelineItemTweet(itemContent);
+            const id = String(
+                tweet?.rest_id ||
+                tweet?.legacy?.id_str ||
+                ''
+            );
+            if (id) ids.push(id);
+        }
+
+        return ids;
+    }
+
+    function getTimelineEntryNewestTime(entry) {
+        let newest = 0;
+
+        for (const itemContent of
+            getTimelineEntryItemContents(entry)) {
+            const tweet = getTimelineItemTweet(itemContent);
+            const value = Date.parse(
+                tweet?.legacy?.created_at || ''
+            );
+            if (Number.isFinite(value)) {
+                newest = Math.max(newest, value);
+            }
+        }
+
+        return newest;
+    }
+
+    function isStandaloneProfileMentionEntry(
+        entry,
+        profileUsername
+    ) {
+        const itemContents =
+            getTimelineEntryItemContents(entry);
+
+        if (itemContents.length !== 1) {
+            return false;
+        }
+
+        const tweet = getTimelineItemTweet(itemContents[0]);
+        const legacy = tweet?.legacy;
+        const tweetId = String(
+            tweet?.rest_id || legacy?.id_str || ''
+        );
+        const conversationId = String(
+            legacy?.conversation_id_str || ''
+        );
+        const targetUsername = String(
+            legacy?.in_reply_to_screen_name || ''
+        ).toLowerCase();
+        const text = String(legacy?.full_text || '')
+            .trimStart();
+
+        return Boolean(
+            tweetId &&
+            conversationId === tweetId &&
+            !legacy?.in_reply_to_status_id_str &&
+            targetUsername &&
+            targetUsername !== profileUsername &&
+            getTimelineTweetUsername(tweet) === profileUsername &&
+            text.toLowerCase().startsWith(
+                '@' + targetUsername
+            )
+        );
+    }
+
+    function mergeStandaloneMentionsIntoReplies(
+        repliesJson,
+        originalsJson
+    ) {
+        const match = location.pathname.match(
+            /^\/([A-Za-z0-9_]{1,15})\/with_replies\/?$/
+        );
+        if (!match) return false;
+
+        const profileUsername = match[1].toLowerCase();
+        const repliesInstructions =
+            getProfileTimelineInstructions(repliesJson);
+        const originalsInstructions =
+            getProfileTimelineInstructions(originalsJson);
+
+        if (
+            !repliesInstructions.length ||
+            !originalsInstructions.length
+        ) {
+            return false;
+        }
+
+        const repliesAddEntries =
+            repliesInstructions.find(
+                instruction =>
+                    Array.isArray(instruction?.entries) &&
+                    instruction.type === 'TimelineAddEntries'
+            );
+
+        if (!repliesAddEntries) return false;
+
+        const existingIds = new Set();
+        for (const instruction of repliesInstructions) {
+            const entries = [];
+            if (instruction?.entry) entries.push(instruction.entry);
+            if (Array.isArray(instruction?.entries)) {
+                entries.push(...instruction.entries);
+            }
+            for (const entry of entries) {
+                for (const id of getTimelineEntryTweetIds(entry)) {
+                    existingIds.add(id);
+                }
+            }
+        }
+
+        const standaloneEntries = [];
+        for (const instruction of originalsInstructions) {
+            if (!Array.isArray(instruction?.entries)) continue;
+            for (const entry of instruction.entries) {
+                if (!isStandaloneProfileMentionEntry(
+                    entry,
+                    profileUsername
+                )) {
+                    continue;
+                }
+
+                const ids = getTimelineEntryTweetIds(entry);
+                if (!ids.length || ids.some(id => existingIds.has(id))) {
+                    continue;
+                }
+
+                let clonedEntry;
+                try {
+                    clonedEntry = JSON.parse(JSON.stringify(entry));
+                }
+                catch (e) {
+                    clonedEntry = entry;
+                }
+
+                standaloneEntries.push(clonedEntry);
+                for (const id of ids) existingIds.add(id);
+            }
+        }
+
+        if (!standaloneEntries.length) return false;
+
+        standaloneEntries.sort(
+            (a, b) =>
+                getTimelineEntryNewestTime(b) -
+                getTimelineEntryNewestTime(a)
+        );
+
+        const targetEntries = repliesAddEntries.entries;
+
+        for (const standaloneEntry of standaloneEntries) {
+            const standaloneTime =
+                getTimelineEntryNewestTime(standaloneEntry);
+            let insertIndex = targetEntries.findIndex(entry => {
+                const cursorType = entry?.content?.cursorType;
+                if (cursorType) return false;
+                const entryTime = getTimelineEntryNewestTime(entry);
+                return Boolean(
+                    standaloneTime &&
+                    entryTime &&
+                    entryTime < standaloneTime
+                );
+            });
+
+            if (insertIndex < 0) {
+                insertIndex = targetEntries.findIndex(
+                    entry =>
+                        entry?.content?.cursorType === 'Bottom'
+                );
+            }
+
+            if (insertIndex < 0) {
+                insertIndex = targetEntries.length;
+            }
+
+            targetEntries.splice(
+                insertIndex,
+                0,
+                standaloneEntry
+            );
+        }
+
+        return true;
     }
 
     function rememberTimelineEntryTweetIds(
@@ -5657,19 +5933,72 @@
     const RepostFetch =
         pageWindow.fetch;
 
+    function fetchOriginalsTimelineForReplies(
+        requestUrl,
+        requestInput,
+        requestInit
+    ) {
+        const originalsUrl =
+            buildOriginalsTimelineUrl(requestUrl);
+
+        if (!originalsUrl || typeof RepostFetch !== 'function') {
+            return Promise.resolve(null);
+        }
+
+        let init = requestInit;
+
+        if (
+            typeof pageWindow.Request === 'function' &&
+            requestInput instanceof pageWindow.Request
+        ) {
+            init = {
+                method: requestInput.method,
+                headers: requestInput.headers,
+                credentials: requestInput.credentials,
+                mode: requestInput.mode,
+                cache: requestInput.cache,
+                redirect: requestInput.redirect,
+                referrer: requestInput.referrer,
+                referrerPolicy: requestInput.referrerPolicy,
+                integrity: requestInput.integrity,
+                signal: requestInput.signal
+            };
+        }
+
+        return RepostFetch.call(
+            pageWindow,
+            originalsUrl,
+            init
+        ).then(response => {
+            if (!response?.ok) return null;
+            return response.json();
+        }).catch(() => null);
+    }
+
     if (typeof RepostFetch === 'function') {
         pageWindow.fetch =
             async function (...args) {
+                const requestUrl =
+                    typeof args[0] === 'string'
+                        ? args[0]
+                        : args[0]?.url || '';
+
+                const originalsJsonPromise =
+                    shouldAddStandaloneMentionsToReplies(
+                        requestUrl
+                    )
+                        ? fetchOriginalsTimelineForReplies(
+                            requestUrl,
+                            args[0],
+                            args[1]
+                        )
+                        : null;
+
                 const response =
                     await RepostFetch.apply(
                         this,
                         args
                     );
-
-                const requestUrl =
-                    typeof args[0] === 'string'
-                        ? args[0]
-                        : args[0]?.url || '';
 
                 if (isProfileMetadataRequest(requestUrl)) {
                     try {
@@ -5700,12 +6029,33 @@
                     filteredJson =
                         JSON.parse(originalText);
 
+                    let changed = false;
+
+                    if (originalsJsonPromise) {
+                        const originalsJson =
+                            await originalsJsonPromise;
+
+                        if (
+                            originalsJson &&
+                            mergeStandaloneMentionsIntoReplies(
+                                filteredJson,
+                                originalsJson
+                            )
+                        ) {
+                            changed = true;
+                        }
+                    }
+
                     if (
-                        !filterAllTimelineJson(
+                        filterAllTimelineJson(
                             filteredJson,
                             requestUrl
                         )
                     ) {
+                        changed = true;
+                    }
+
+                    if (!changed) {
                         // Do not wrap an unchanged Response. X keeps the
                         // original object in its virtual timeline cache and
                         // needs its native identity when restoring entries
