@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X - Default All + Legacy Media
 // @namespace    x-profile-media-control.pub
-// @version      3.1.2
+// @version      3.2.0
 // @author       bbb
 // @description  Default profile to All, restore legacy mixed Media, add Media/Likes shortcut buttons, SPA navigation
 // @match        https://x.com/*
@@ -16,6 +16,9 @@
 
 (function () {
     'use strict';
+
+    
+    
 
     function isNewXUi() {
         const main = document.querySelector('main');
@@ -4273,8 +4276,792 @@
         );
     }
 
-    const ORIGINALS_TIMELINE_OPERATION_ID =
-        '0L_XictlTdXhxJyxhMDxQA';
+    const ORIGINALS_TIMELINE_FALLBACK_OPERATION_ID =
+        'ZFKu1DFS63hgrkLzR3Hsdw';
+    const ORIGINALS_TIMELINE_OPERATION_ID_KEY =
+        'x-default-all-originals-timeline-operation-id';
+    let originalsTimelineOperationId = String(
+        GM_getValue(
+            ORIGINALS_TIMELINE_OPERATION_ID_KEY,
+            ORIGINALS_TIMELINE_FALLBACK_OPERATION_ID
+        ) || ORIGINALS_TIMELINE_FALLBACK_OPERATION_ID
+    );
+    const TWEET_DETAIL_OPERATION_ID_KEY =
+        'x-default-all-tweet-detail-operation-id';
+    let tweetDetailOperationId = String(GM_getValue(
+        TWEET_DETAIL_OPERATION_ID_KEY, 'dQDdKtt882nl-Km98FJGSQ'
+    ) || 'dQDdKtt882nl-Km98FJGSQ');
+    
+    const standaloneMentionIds = new Set();
+    
+    const standaloneMentionProfiles = new Map();
+    const mentionBridgeCells = new Map();
+    const mentionReactEventBridgedCells = new WeakSet();
+    const mentionSavedReactProps = new WeakMap();
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    const deletedNativeMentionIds = new Set();
+
+    function getDeletedMentionRequestId(url,body) {
+        if (!/\/DeleteTweet(?:\?|$)/.test(String(url || ''))) return '';
+        try {
+            const payload=typeof body==='string' ? JSON.parse(body) : null;
+            const id=String(payload?.variables?.tweet_id || '');
+            return /^\d+$/.test(id) ? id : '';
+        }
+        catch (_) { return ''; }
+    }
+
+    function applySuccessfulMentionDeletion(id,json) {
+        if (!id || !json?.data?.delete_tweet || json?.errors?.length ||
+            (!standaloneMentionIds.has(id) && !nativeMentionShells.has(id))) return false;
+        deletedNativeMentionIds.add(id);
+        standaloneMentionIds.delete(id);
+        standaloneMentionProfiles.delete(id);
+        nativeMentionElements.delete(id);
+        mentionBridgeCells.delete(id);
+        const shell=nativeMentionShells.get(id);
+        nativeMentionShells.delete(id);
+        nativeMentionPortalList=nativeMentionPortalList.filter(portal=>portal.key!=='standalone-portal-'+id);
+        nativeMentionPortalSignature='';
+        if (nativeMentionHost?._reactInternals?.return) nativeMentionHost.forceUpdate();
+        shell?.remove();
+        resetNativeMentionLayout();
+        layoutNativeMentionPortals();
+        
+        return true;
+    }
+
+    function hydrateStandaloneOriginals(json,profile,store) {
+        const state=store.getState();
+        const knownTweets=state?.entities?.tweets?.entities || {};
+        const knownUsers=state?.entities?.users?.entities || {};
+        const tweets={},users={};
+        const sample=Object.values(knownTweets).find(tweet=>tweet?.created_at);
+        const normalizeTweet=(raw,depth=0)=>{
+            const tweet=unwrapTimelineTweet(raw);
+            const id=String(tweet?.rest_id || tweet?.legacy?.id_str || '');
+            if (!/^\d+$/.test(id) || !tweet?.legacy || depth>4 || deletedNativeMentionIds.has(id)) return '';
+            if (knownTweets[id] || tweets[id]) return id;
+            const author=tweet.core?.user_results?.result;
+            const authorId=String(author?.rest_id || author?.legacy?.id_str || '');
+            if (!/^\d+$/.test(authorId)) return '';
+            if (!knownUsers[authorId] && !users[authorId]) {
+                const user={...author.legacy,id_str:authorId};
+                if (author.core?.name) user.name=author.core.name;
+                if (author.core?.screen_name) user.screen_name=author.core.screen_name;
+                if (author.avatar?.image_url) user.profile_image_url_https=author.avatar.image_url;
+                if (typeof author.privacy?.protected==='boolean') user.protected=author.privacy.protected;
+                for(const key of ['is_blue_verified','profile_image_shape','affiliates_highlighted_label']) {
+                    if (key in author) user[key]=author[key];
+                }
+                users[authorId]=user;
+            }
+            const normalized={...tweet.legacy,id_str:id,user:authorId,
+                text:tweet.legacy.full_text || tweet.legacy.text || ''};
+            for(const key of ['edit_control','is_translatable','has_super_follower','grok_analysis_button',
+                'grok_annotations','cashtag_attachments','views','note_tweet','birdwatch_pivot','unmention_data']) {
+                if (key in tweet) normalized[key]=tweet[key];
+            }
+            if (tweet.legacy.in_reply_to_user_id_str) normalized.in_reply_to_user=String(tweet.legacy.in_reply_to_user_id_str);
+            if (sample && typeof sample.created_at==='number') {
+                const date=Date.parse(tweet.legacy.created_at || '');
+                if (Number.isFinite(date)) normalized.created_at=date;
+            } else if (sample?.created_at instanceof Date) {
+                normalized.created_at=new Date(tweet.legacy.created_at);
+            }
+            tweets[id]=normalized;
+            for(const [field,result] of [['quoted_status',tweet.quoted_status_result],['retweeted_status',tweet.legacy.retweeted_status_result || tweet.retweeted_status_result]]) {
+                if (!result?.result) continue;
+                const relatedId=normalizeTweet(result.result,depth+1);
+                if (relatedId) normalized[field]=relatedId;
+            }
+            return id;
+        };
+        for(const entry of getShortThreadEntries(json)) {
+            if (!isStandaloneProfileMentionEntry(entry,profile)) continue;
+            for(const content of getTimelineEntryItemContents(entry)) normalizeTweet(getTimelineItemTweet(content));
+        }
+        const ids=Object.keys(tweets);
+        if (!ids.length) return false;
+        store.dispatch({type:'rweb/entities/ADD_ENTITIES',payload:{tweets,users}});
+        
+        return true;
+    }
+
+    const nativeStandaloneBootstrap = new Map();
+    const nativeStandaloneFeatureNames = [
+        'rweb_video_screen_enabled','rweb_cashtags_enabled',
+        'profile_label_improvements_pcf_label_in_post_enabled','responsive_web_profile_redirect_enabled',
+        'rweb_tipjar_consumption_enabled','verified_phone_label_enabled',
+        'creator_subscriptions_tweet_preview_api_enabled','responsive_web_graphql_timeline_navigation_enabled',
+        'premium_content_api_read_enabled','communities_web_enable_tweet_community_results_fetch',
+        'c9s_tweet_anatomy_moderator_badge_enabled','responsive_web_grok_analyze_button_fetch_trends_enabled',
+        'responsive_web_grok_analyze_post_followups_enabled','rweb_cashtags_composer_attachment_enabled',
+        'responsive_web_jetfuel_frame','rweb_sports_post_context_enabled','x_elections_post_context_enabled',
+        'responsive_web_grok_share_attachment_enabled','responsive_web_grok_annotations_enabled',
+        'articles_preview_enabled','responsive_web_edit_tweet_api_enabled',
+        'rweb_conversational_replies_downvote_enabled','graphql_is_translatable_rweb_tweet_is_translatable_enabled',
+        'view_counts_everywhere_api_enabled','longform_notetweets_consumption_enabled',
+        'responsive_web_twitter_article_tweet_consumption_enabled','content_disclosure_indicator_enabled',
+        'content_disclosure_ai_generated_indicator_enabled','responsive_web_grok_show_grok_translated_post',
+        'responsive_web_grok_analysis_button_from_backend','post_ctas_fetch_enabled',
+        'freedom_of_speech_not_reach_fetch_enabled','standardized_nudges_misinfo',
+        'tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled',
+        'longform_notetweets_rich_text_read_enabled','longform_notetweets_inline_media_enabled',
+        'responsive_web_nested_quote_preview_enabled','responsive_web_grok_image_annotation_enabled',
+        'responsive_web_grok_imagine_annotation_enabled','responsive_web_made_on_x_label_enabled',
+        'responsive_web_grok_community_note_auto_translation_is_enabled','responsive_web_enhance_cards_enabled'
+    ];
+
+    function findNativeMentionStore() {
+        for (const article of document.querySelectorAll('article[data-testid="tweet"]')) {
+            for(let fiber=getMentionFiber(article),depth=0;fiber && depth<100;fiber=fiber.return,depth++) {
+                const store=fiber.memoizedProps?.store || fiber.memoizedProps?.value?.store || fiber.stateNode?.context?.store;
+                if (typeof store?.getState==='function' && typeof store?.dispatch==='function') return store;
+            }
+        }
+        return null;
+    }
+
+    function startNativeStandaloneBootstrap(profile) {
+        if (nativeStandaloneBootstrap.has(profile)) return true;
+        const store=findNativeMentionStore();
+        if (!store) return false;
+        const users=store.getState()?.entities?.users?.entities || {};
+        const match=Object.entries(users).find(([,user])=>
+            String(user?.screen_name || user?.legacy?.screen_name || user?.core?.screen_name || '').toLowerCase()===profile);
+        if (!match) return false;
+        const userId=String(match[1]?.id_str || match[0]);
+        let extra=null;
+        try { store.dispatch((_dispatch,_getState,value)=>{extra=value;}); }
+        catch (_) { return false; }
+        let api;
+        try { api=extra?.api; }
+        catch (_) { return false; }
+        if (typeof api?.apiClient?.graphQL!=='function') return false;
+        const state={status:'loading',userId};
+        nativeStandaloneBootstrap.set(profile,state);
+        
+        const features={};
+        for(const name of nativeStandaloneFeatureNames) {
+            try { features[name]=Boolean(extra?.featureSwitches?.getValue(name)); }
+            catch (_) { features[name]=false; }
+        }
+        const variables={userId,count:100,includePromotedContent:true,
+            withQuickPromoteEligibilityTweetFields:true,withVoice:true};
+        const operation={queryId:originalsTimelineOperationId,
+            operationName:'UserOriginalsTimeline',operationType:'query',
+            metadata:{featureSwitches:nativeStandaloneFeatureNames,fieldToggles:['withArticlePlainText']}};
+        
+        Promise.resolve().then(()=>api.apiClient.graphQL(operation,variables,undefined,{
+            fieldToggles:{withArticlePlainText:false}
+        })).then(async response=>{
+            let json=response;
+            if (typeof response?.json==='function') json=await response.json();
+            else if (response?.body?.data) json=response.body;
+            else if (response?.data?.data) json=response.data;
+            if (json?.user || json?.user_result_by_screen_name) json={data:json};
+            const instructions=getProfileTimelineInstructions(json);
+            state.status=instructions.length ? 'loaded' : 'unrecognized-response';
+            hydrateStandaloneOriginals(json,profile,store);
+            registerStandaloneOriginals(json,profile);
+            const ids=[...standaloneMentionIds].filter(id=>standaloneMentionProfiles.get(id)===profile);
+            state.candidateCount=ids.length;
+            
+            
+        }).catch(error=>{
+            state.status='error';
+            
+        });
+        return true;
+    }
+
+    const standaloneRequestsByProfile = new Map();
+    const standaloneRecoveryByProfile = new Map();
+    let standaloneRecoveryRoute = '';
+
+    function getStandaloneRequestProfile() {
+        const match=location.pathname.match(/^\/([A-Za-z0-9_]{1,15})(?:\/(?:all|with_replies))?\/?$/);
+        return match && isProfileUsername(match[1]) ? match[1].toLowerCase() : '';
+    }
+
+    function rememberStandaloneRequest(requestUrl, requestInput, requestInit) {
+        if (!isAllProfileTimelineRequest(requestUrl)) return;
+        const profile=getStandaloneRequestProfile();
+        if (!profile) return;
+        try {
+            const url=new URL(requestUrl,location.origin);
+            const variables=JSON.parse(url.searchParams.get('variables') || '{}');
+            if (!variables.userId || variables.cursor) return;
+            const headers=requestInit?.headers || requestInput?.headers;
+            standaloneRequestsByProfile.set(profile,{
+                url:String(requestUrl),init:{headers,credentials:'include'}
+            });
+            
+        }
+        catch (_) {}
+    }
+
+    function registerStandaloneOriginals(json,profile) {
+        if (!profile || !json) return;
+        const ids=[];
+        for (const entry of getShortThreadEntries(json)) {
+            if (!isStandaloneProfileMentionEntry(entry,profile)) continue;
+            for (const id of getTimelineEntryTweetIds(entry)) {
+                standaloneMentionIds.add(id);
+                standaloneMentionProfiles.set(id,profile);
+                ids.push(id);
+            }
+        }
+        
+    }
+
+    function recoverStandaloneCandidatesOnReplies() {
+        const match=location.pathname.match(/^\/([A-Za-z0-9_]{1,15})\/with_replies\/?$/);
+        if (!match) { standaloneRecoveryRoute='';return; }
+        const profile=match[1].toLowerCase();
+        if (standaloneRecoveryRoute===profile) return;
+        const request=standaloneRequestsByProfile.get(profile);
+        if (!request) {
+            if (startNativeStandaloneBootstrap(profile)) standaloneRecoveryRoute=profile;
+            return;
+        }
+        standaloneRecoveryRoute=profile;
+        if ([...standaloneMentionProfiles.values()].includes(profile) || standaloneRecoveryByProfile.has(profile)) return;
+        
+        const promise=fetchOriginalsTimelineForReplies(request.url,request.url,request.init,profile)
+            .then(json=>{
+                
+            }).finally(()=>standaloneRecoveryByProfile.delete(profile));
+        standaloneRecoveryByProfile.set(profile,promise);
+    }
+
+    const nativeMentionLayoutStates = new Map();
+
+    function isMentionMenuOpen() {
+        return Boolean(document.querySelector('[role="menu"], [data-testid="Dropdown"]'));
+    }
+
+    function resetNativeMentionLayout() {
+        for (const [parent, state] of nativeMentionLayoutStates) {
+            for (const [cell, record] of state.translations) {
+                if (cell.style.translate === record.applied) cell.style.translate = record.original;
+            }
+            if (parent.style.minHeight === state.lastWrittenHeight) parent.style.minHeight = state.originalMinHeight;
+        }
+        nativeMentionLayoutStates.clear();
+    }
+
+    function layoutNativeMentionPortals() {
+        if (!/\/with_replies\/?$/.test(location.pathname) || isMentionMenuOpen()) return;
+        const cells = [...nativeMentionShells.entries()]
+            .filter(([,cell])=>cell.isConnected)
+            .sort(([a],[b])=>a.length===b.length ? b.localeCompare(a) : b.length-a.length);
+        const parent = cells[0]?.[1]?.parentElement;
+        if (!parent || cells.some(([,cell])=>cell.parentElement!==parent)) return;
+        const shellSet = new Set(cells.map(([,cell])=>cell));
+        const nativeCells = [...parent.children].filter(cell=>
+            !shellSet.has(cell) && cell.matches('[data-testid="cellInnerDiv"], li[data-index]'));
+        const parseY = cell => {
+            const match=String(cell.style.transform||'').match(/translateY\((-?[\d.]+)px\)/);
+            return match ? Number(match[1]) : null;
+        };
+        let state=nativeMentionLayoutStates.get(parent);
+        if (!state) {
+            const ys=nativeCells.map(parseY).filter(y=>y!==null);
+            if (!ys.length) return;
+            state={anchorY:Math.min(...ys),heights:new Map(),translations:new Map(),
+                originalMinHeight:parent.style.minHeight,lastWrittenHeight:null,appliedTranslate:''};
+            nativeMentionLayoutStates.set(parent,state);
+        }
+        for (const [id,cell] of cells) {
+            const height=Math.ceil(cell.getBoundingClientRect().height || cell.scrollHeight || 0);
+            if (height>0) state.heights.set(id,height);
+            if (!state.heights.has(id)) return;
+        }
+        let nextY=state.anchorY;
+        for (const [id,cell] of cells) {
+            cell.style.translate='';
+            cell.style.transform='translateY('+nextY+'px)';
+            nextY+=state.heights.get(id);
+        }
+        const offset=nextY-state.anchorY;
+        const applied='0px '+offset+'px';
+        for (const cell of nativeCells) {
+            const y=parseY(cell);
+            if (y===null || y<state.anchorY) continue;
+            if (!state.translations.has(cell)) state.translations.set(cell,{original:cell.style.translate || '',applied:null});
+            const record=state.translations.get(cell);
+            if (record.original) continue;
+            cell.style.translate=applied;
+            record.applied=applied;
+        }
+        state.appliedTranslate=applied;
+        if (parent.style.minHeight!==state.lastWrittenHeight) state.originalMinHeight=parent.style.minHeight;
+        const base=parseFloat(state.originalMinHeight);
+        if (Number.isFinite(base)) {
+            state.lastWrittenHeight=(base+offset)+'px';
+            parent.style.minHeight=state.lastWrittenHeight;
+        }
+    }
+
+    const nativeMentionElements = new Map();
+    const nativeMentionShells = new Map();
+    let nativeMentionHost = null;
+    let nativeMentionHostRender = null;
+    let nativeMentionRenderWrapper = null;
+    let nativeMentionPortalList = [];
+    let nativeMentionPortalSignature = '';
+    
+
+    function getMentionFiber(element) {
+        if (!element) return null;
+        const key = Object.getOwnPropertyNames(element).find(name =>
+            name.startsWith('__reactFiber$') || name.startsWith('__reactInternalInstance$'));
+        return key ? element[key] : null;
+    }
+
+    function findMentionReactElementTag(fiber) {
+        for (let parent = fiber?.return, depth = 0; parent && depth < 12; parent = parent.return, depth++) {
+            const children = parent.memoizedProps?.children;
+            const values = Array.isArray(children) ? children : [children];
+            for (const child of values) {
+                if (child && typeof child === 'object' && child.$$typeof && 'type' in child) return child.$$typeof;
+            }
+        }
+        return null;
+    }
+
+    function releaseNativeMentionHost() {
+        resetNativeMentionLayout();
+        const host = nativeMentionHost;
+        const original = nativeMentionHostRender;
+        const wrapper = nativeMentionRenderWrapper;
+        nativeMentionHost = null;
+        nativeMentionHostRender = null;
+        nativeMentionRenderWrapper = null;
+        nativeMentionPortalList = [];
+        nativeMentionPortalSignature = '';
+        if (host && host.render === wrapper) {
+            host.render = original;
+            if (host._reactInternals?.return) host.forceUpdate();
+        }
+        for (const shell of nativeMentionShells.values()) shell.remove();
+        nativeMentionShells.clear();
+    }
+
+    function refreshNativeMentionPortals() {
+        const allMatch = location.pathname.match(/^\/([A-Za-z0-9_]{1,15})\/all\/?$/);
+        if (allMatch) {
+            if (nativeMentionHost) releaseNativeMentionHost();
+            for (const id of standaloneMentionIds) {
+                if (standaloneMentionProfiles.get(id) !== allMatch[1].toLowerCase()) continue;
+                const link = document.querySelector(`a[href*="/status/${id}"]`);
+                const article = link?.closest('article[data-testid="tweet"]');
+                let candidate = null;
+                for (let fiber = getMentionFiber(article), depth = 0; fiber && depth < 60; fiber = fiber.return, depth++) {
+                    if (String(fiber.memoizedProps?.tweetId || '') === id && typeof fiber.type !== 'string') candidate = fiber;
+                }
+                if (!candidate) continue;
+                const tag = findMentionReactElementTag(candidate);
+                if (!tag) continue;
+                const props = {...candidate.memoizedProps};
+                delete props.ref;
+                nativeMentionElements.set(id, {
+                    $$typeof:tag, type:candidate.type, key:'native-standalone-'+id,
+                    ref:null, props, _owner:null
+                });
+            }
+            return;
+        }
+        const repliesMatch = location.pathname.match(/^\/([A-Za-z0-9_]{1,15})\/with_replies\/?$/);
+        if (!repliesMatch) {
+            if (nativeMentionHost) releaseNativeMentionHost();
+            return;
+        }
+        const profile = repliesMatch[1].toLowerCase();
+        const ids = [...standaloneMentionIds].filter(id =>
+            standaloneMentionProfiles.get(id) === profile);
+        if (!ids.length) return;
+        if (nativeMentionHost && isMentionMenuOpen()) return;
+        const nativeArticle = [...document.querySelectorAll('article[data-testid="tweet"]')].find(article => {
+            const cell = article.closest('[data-testid="cellInnerDiv"], li[data-index]');
+            return getMentionFiber(article) && !cell?.dataset?.xNativeMentionPortal && !cell?.dataset?.xReactEventBridge;
+        });
+        if (!nativeArticle) return;
+        let template = null;
+        for (let fiber=getMentionFiber(nativeArticle),depth=0;fiber && depth<60;fiber=fiber.return,depth++) {
+            if (fiber.memoizedProps?.tweetId && typeof fiber.type !== 'string') template=fiber;
+        }
+        if (template) {
+            const tag=findMentionReactElementTag(template);
+            if (tag) for (const id of ids) {
+                if (nativeMentionElements.has(id)) continue;
+                const props={tweetId:id,withActions:true,withActionsDisabled:false};
+                for (const key of ['withInlineMedia','withCardLinks','withSocialContext',
+                    'withUserPresence','withElectionsPostContext','withSportsPostContext',
+                    'tweetContext','tweetTextSize','displayBlocked']) {
+                    if (key in template.memoizedProps) props[key]=template.memoizedProps[key];
+                }
+                nativeMentionElements.set(id,{
+                    $$typeof:tag,type:template.type,key:'native-standalone-'+id,
+                    ref:null,props,_owner:null
+                });
+                
+            }
+        }
+        const renderableIds=ids.filter(id=>nativeMentionElements.has(id));
+        if (!renderableIds.length) return;
+        let host = nativeMentionHost?._reactInternals?.return ? nativeMentionHost : null;
+        for (let fiber=getMentionFiber(nativeArticle),depth=0;fiber && depth<100;fiber=fiber.return,depth++) {
+            const instance=fiber.stateNode;
+            if (typeof instance?.render === 'function' && typeof instance?.forceUpdate === 'function' &&
+                fiber.memoizedProps?.namespace && fiber.memoizedProps?.data?.profile_id && !nativeMentionHost?._reactInternals?.return) host=instance;
+        }
+        if (!host) {
+            
+            return;
+        }
+        if (nativeMentionHost && nativeMentionHost !== host) releaseNativeMentionHost();
+        if (!nativeMentionHost) {
+            nativeMentionHost=host;
+            nativeMentionHostRender=host.render;
+            const original=host.render;
+            nativeMentionRenderWrapper=function(...args) {
+                const output=original.apply(this,args);
+                return nativeMentionPortalList.length ? [output,...nativeMentionPortalList] : output;
+            };
+            host.render=nativeMentionRenderWrapper;
+        }
+        const referenceCell=nativeArticle.closest('[data-testid="cellInnerDiv"], li[data-index]');
+        if (!referenceCell?.parentElement) return;
+        for (const id of renderableIds) {
+            const link=document.querySelector(`a[href*="/status/${id}"]`);
+            const existing=link?.closest('[data-testid="cellInnerDiv"], li[data-index]');
+            if (existing && !existing.dataset.xReactEventBridge && !existing.dataset.xNativeMentionPortal) continue;
+            if (nativeMentionShells.get(id)?.isConnected) continue;
+            const source=existing || mentionBridgeCells.get(id) || referenceCell;
+            if (!source) continue;
+            const shell=document.createElement('div');
+            shell.className=source.className;
+            shell.setAttribute('data-testid','cellInnerDiv');
+            shell.style.cssText='position:absolute;top:0;left:0;right:0;width:100%;'+
+                'display:flex;flex-direction:column;opacity:1;visibility:visible;'+
+                'filter:none;content-visibility:visible;pointer-events:auto;';
+            
+            shell.dataset.xNativeMentionPortal=id;
+            shell.classList.remove('x-hidden-other-mention','x-hidden-all-reply-link');
+            shell.style.visibility='';
+            shell.style.transform=referenceCell.style.transform;
+            referenceCell.parentElement.insertBefore(shell,referenceCell);
+            if (existing?.dataset.xReactEventBridge) existing.remove();
+            nativeMentionShells.set(id,shell);
+            mentionBridgeCells.set(id,shell);
+        }
+        const portalIds=renderableIds.filter(id=>nativeMentionShells.get(id)?.isConnected);
+        const signature=profile+'|'+portalIds.join(',');
+        if (signature===nativeMentionPortalSignature) return;
+        nativeMentionPortalSignature=signature;
+        nativeMentionPortalList=portalIds.map(id=>({
+            $$typeof:Symbol.for('react.portal'),key:'standalone-portal-'+id,
+            children:nativeMentionElements.get(id),containerInfo:nativeMentionShells.get(id),implementation:null
+        }));
+        
+        host.forceUpdate();
+    }
+
+    setInterval(function () {
+        try { recoverStandaloneCandidatesOnReplies(); refreshNativeMentionPortals(); }
+        catch (error) {}
+        for (const id of standaloneMentionIds) {
+            const link = document.querySelector(
+                `a[href*="/status/${id}"]`
+            );
+            const cell = link?.closest(
+                '[data-testid="cellInnerDiv"], li[data-index]'
+            );
+            
+            
+
+            const profileUsername =
+                standaloneMentionProfiles.get(id) || '';
+
+            if (
+                /^\/[A-Za-z0-9_]{1,15}\/all\/?$/.test(
+                    location.pathname
+                ) &&
+                cell
+            ) {
+                for (const element of [
+                    cell,
+                    ...cell.querySelectorAll('*')
+                ]) {
+                    const reactKey = Object.getOwnPropertyNames(
+                        element
+                    ).find(name => name.startsWith('__reactProps$'));
+                    if (reactKey && element[reactKey]) {
+                        mentionSavedReactProps.set(
+                            element,
+                            element[reactKey]
+                        );
+                    }
+                }
+                mentionBridgeCells.set(id, cell);
+            }
+
+            if (
+                location.pathname.toLowerCase() ===
+                    '/' + profileUsername + '/with_replies' &&
+                !nativeMentionElements.has(id) &&
+                !link
+            ) {
+                const savedCell = mentionBridgeCells.get(id);
+                const timelineCells = Array.from(
+                    document.querySelectorAll(
+                        '[data-testid="cellInnerDiv"]'
+                    )
+                );
+                const referenceCell = timelineCells.find(candidate =>
+                    candidate.querySelector(
+                        'article[data-testid="tweet"]'
+                    )
+                );
+
+                if (
+                    savedCell &&
+                    !savedCell.isConnected &&
+                    referenceCell?.parentElement
+                ) {
+                    savedCell.classList.remove(
+                        'x-hidden-other-mention',
+                        'x-hidden-all-reply-link'
+                    );
+                    referenceCell.parentElement.insertBefore(
+                        savedCell,
+                        referenceCell
+                    );
+
+                    if (!mentionReactEventBridgedCells.has(savedCell)) {
+                        mentionReactEventBridgedCells.add(savedCell);
+                        savedCell.dataset.xReactEventBridge = 'true';
+
+                        const getReactProps = element => {
+                            if (!element) return null;
+                            const key = Object.getOwnPropertyNames(
+                                element
+                            ).find(name =>
+                                name.startsWith('__reactProps$')
+                            );
+                            return (
+                                (key ? element[key] : null) ||
+                                mentionSavedReactProps.get(element) ||
+                                null
+                            );
+                        };
+
+                        const makeEventProxy = (
+                            event,
+                            currentTarget
+                        ) => new Proxy(event, {
+                            get: function (target, property) {
+                                if (property === 'currentTarget') {
+                                    return currentTarget;
+                                }
+                                if (property === 'nativeEvent') {
+                                    return target;
+                                }
+                                const value = Reflect.get(
+                                    target,
+                                    property,
+                                    target
+                                );
+                                return typeof value === 'function'
+                                    ? value.bind(target)
+                                    : value;
+                            }
+                        });
+
+                        const forwardReactEvent = (
+                            event,
+                            handlerNames
+                        ) => {
+                            let element = event.target;
+
+                            while (
+                                element &&
+                                savedCell.contains(element)
+                            ) {
+                                const props = getReactProps(element);
+
+                                for (const name of handlerNames) {
+                                    const handler = props?.[name];
+                                    if (typeof handler !== 'function') {
+                                        continue;
+                                    }
+
+                                    try {
+                                        handler(makeEventProxy(
+                                            event,
+                                            element
+                                        ));
+                                        
+                                    }
+                                    catch (error) {
+                                        
+                                    }
+                                    return;
+                                }
+
+                                if (element === savedCell) break;
+                                element = element.parentElement;
+                            }
+                        };
+
+                        savedCell.addEventListener(
+                            'click',
+                            event => forwardReactEvent(
+                                event,
+                                ['onClick']
+                            ),
+                            true
+                        );
+                        savedCell.addEventListener(
+                            'mouseover',
+                            event => forwardReactEvent(
+                                event,
+                                ['onMouseOver', 'onMouseEnter']
+                            ),
+                            true
+                        );
+                        savedCell.addEventListener(
+                            'mouseout',
+                            event => forwardReactEvent(
+                                event,
+                                ['onMouseOut', 'onMouseLeave']
+                            ),
+                            true
+                        );
+                        savedCell.addEventListener(
+                            'pointerover',
+                            event => forwardReactEvent(
+                                event,
+                                ['onPointerOver', 'onPointerEnter']
+                            ),
+                            true
+                        );
+                        savedCell.addEventListener(
+                            'pointerout',
+                            event => forwardReactEvent(
+                                event,
+                                ['onPointerOut', 'onPointerLeave']
+                            ),
+                            true
+                        );
+                        savedCell.addEventListener(
+                            'focusin',
+                            event => forwardReactEvent(
+                                event,
+                                ['onFocus']
+                            ),
+                            true
+                        );
+                        savedCell.addEventListener(
+                            'focusout',
+                            event => forwardReactEvent(
+                                event,
+                                ['onBlur']
+                            ),
+                            true
+                        );
+                    }
+
+                    const parseTranslateY = element => {
+                        const transform =
+                            element?.style?.transform || '';
+                        const match = transform.match(
+                            /translateY\((-?[\d.]+)px\)/
+                        );
+                        return match ? Number(match[1]) : null;
+                    };
+
+                    const referenceY =
+                        parseTranslateY(referenceCell);
+
+                    if (referenceY !== null) {
+                        savedCell.style.transform =
+                            `translateY(${referenceY}px)`;
+                    }
+
+                    savedCell.style.visibility = 'hidden';
+
+                    requestAnimationFrame(function () {
+                        const bridgeHeight = Math.ceil(
+                            savedCell.getBoundingClientRect().height ||
+                            savedCell.scrollHeight ||
+                            0
+                        );
+
+                        savedCell.style.visibility = '';
+
+                        
+                    });
+                }
+            }
+
+            
+
+            
+            
+        }
+
+        layoutNativeMentionPortals();
+
+    }, 80);
+
+    function rememberOriginalsTimelineOperationId(url) {
+        const detailMatch = String(url || '').match(
+            /\/i\/api\/graphql\/([A-Za-z0-9_-]+)\/TweetDetail(?:\?|$)/
+        );
+        if (detailMatch && detailMatch[1] !== tweetDetailOperationId) {
+            tweetDetailOperationId = detailMatch[1];
+            GM_setValue(TWEET_DETAIL_OPERATION_ID_KEY, tweetDetailOperationId);
+        }
+        const match = String(url || '').match(
+            /\/i\/api\/graphql\/([^/]+)\/UserOriginalsTimeline(?:\?|$)/
+        );
+        const operationId = String(match?.[1] || '');
+
+        if (
+            !operationId ||
+            !/^[A-Za-z0-9_-]+$/.test(operationId) ||
+            operationId === originalsTimelineOperationId
+        ) {
+            return;
+        }
+
+        originalsTimelineOperationId = operationId;
+        GM_setValue(
+            ORIGINALS_TIMELINE_OPERATION_ID_KEY,
+            operationId
+        );
+    }
 
     function isRepliesProfileTimelineRequest(url) {
         return String(url || '')
@@ -4282,13 +5069,14 @@
     }
 
     function shouldAddStandaloneMentionsToReplies(url) {
-        if (!isRepliesProfileTimelineRequest(url)) {
+        if (!isAllProfileTimelineRequest(url)) {
             return false;
         }
 
-        if (!/^\/[A-Za-z0-9_]{1,15}\/with_replies\/?$/.test(
+        if (!/^\/[A-Za-z0-9_]{1,15}\/(?:all|with_replies)\/?$/.test(
             location.pathname
         )) {
+            
             return false;
         }
 
@@ -4297,9 +5085,13 @@
             const variables = JSON.parse(
                 requestUrl.searchParams.get('variables') || '{}'
             );
-            return Boolean(variables.userId) && !variables.cursor;
+            const allowed =
+                Boolean(variables.userId) && !variables.cursor;
+            
+            return allowed;
         }
         catch (e) {
+            
             return false;
         }
     }
@@ -4315,14 +5107,14 @@
 
             url.pathname =
                 '/i/api/graphql/' +
-                ORIGINALS_TIMELINE_OPERATION_ID +
+                originalsTimelineOperationId +
                 '/UserOriginalsTimeline';
 
             url.searchParams.set(
                 'variables',
                 JSON.stringify({
                     userId: String(variables.userId),
-                    count: 20,
+                    count: 100,
                     includePromotedContent: true,
                     withQuickPromoteEligibilityTweetFields: true,
                     withVoice: true
@@ -4649,6 +5441,313 @@
         return newest;
     }
 
+    function buildTweetDetailUrl(requestUrl, rootTweetId) {
+        if (!tweetDetailOperationId || !rootTweetId) return '';
+
+        try {
+            const source = new URL(requestUrl, location.origin);
+            const features = source.searchParams.get('features') || '{}';
+            const variables = {
+                focalTweetId: String(rootTweetId),
+                referrer: 'profile',
+                with_rux_injections: false,
+                rankingMode: 'Relevance',
+                includePromotedContent: true,
+                withCommunity: true,
+                withQuickPromoteEligibilityTweetFields: true,
+                withBirdwatchNotes: true,
+                withVoice: true
+            };
+            const fieldToggles = {
+                withPayments: false,
+                withDmBlocks: false,
+                withArticleRichContentState: true,
+                withArticlePlainText: false,
+                withArticleSummaryText: true,
+                withArticleVoiceOver: true,
+                withGrokAnalyze: false,
+                withDisallowedReplyControls: false
+            };
+            const url = new URL(
+                '/i/api/graphql/' + tweetDetailOperationId + '/TweetDetail',
+                location.origin
+            );
+            url.searchParams.set('variables', JSON.stringify(variables));
+            url.searchParams.set('features', features);
+            url.searchParams.set(
+                'fieldToggles',
+                JSON.stringify(fieldToggles)
+            );
+            return url.href;
+        }
+        catch (e) {
+            return '';
+        }
+    }
+
+    function getOwnConversationKey(entry, profileUsername) {
+        if (!Array.isArray(entry?.content?.items) || isPinnedTimelineEntry(entry)) return '';
+        const roots = new Set();
+        for (const content of getTimelineEntryItemContents(entry)) {
+            const tweet = getTimelineItemTweet(content);
+            if (getTimelineTweetUsername(tweet) !== profileUsername) continue;
+            const target = getTimelineTweetTarget(tweet, profileUsername);
+            if (target && target !== profileUsername) continue;
+            const id = String(tweet?.rest_id || tweet?.legacy?.id_str || '');
+            const root = String(tweet?.legacy?.conversation_id_str || '');
+            if (!tweet?.legacy?.in_reply_to_status_id_str && id !== root) continue;
+            if (id && root) roots.add(root);
+        }
+        return roots.size === 1 ? [...roots][0] : '';
+    }
+
+    function reconcileOwnConversationEntries(instructions, profileUsername) {
+        if (!profileUsername || !/^\/[A-Za-z0-9_]{1,15}\/all\/?$/.test(location.pathname) ||
+            !isEnabled(userSettings.hideOtherMentionsInAll)) return false;
+        let cache = ownLongConversationEntriesByProfile.get(profileUsername);
+        if (!cache) {
+            cache = new Map();
+        }
+        const groups = new Map();
+        for (const instruction of instructions) {
+            for (const entry of instruction?.entries || []) {
+                const key = getOwnConversationKey(entry, profileUsername);
+                if (!key) continue;
+                if (!groups.has(key)) groups.set(key, []);
+                groups.get(key).push(entry);
+            }
+        }
+        let changed = false;
+        const replacements = new Map();
+        const compareIds = (a, b) => a.length - b.length || a.localeCompare(b);
+        for (const [rootId, entries] of groups) {
+            const stableId = 'profile-conversation-' + rootId;
+            const previous = cache.get(stableId);
+            const variants = previous ? [...entries, previous] : entries;
+            const ownItems = new Map();
+            const otherItems = new Map();
+            for (const variant of variants) {
+                for (const item of variant.content.items) {
+                    const tweet = getTimelineItemTweet(item?.item?.itemContent);
+                    const id = String(tweet?.rest_id || tweet?.legacy?.id_str || '');
+                    if (!id) continue;
+                    const target = getTimelineTweetTarget(tweet, profileUsername);
+                    const isOwn = getTimelineTweetUsername(tweet) === profileUsername &&
+                        String(tweet?.legacy?.conversation_id_str || '') === rootId &&
+                        (!target || target === profileUsername);
+                    (isOwn ? ownItems : otherItems).set(id, item);
+                }
+            }
+            const rootItem = ownItems.get(rootId);
+            if (!rootItem) continue;
+            const replyIds = [...ownItems.keys()].filter(id => id !== rootId).sort(compareIds);
+            const selectedIds = [rootId, ...replyIds.slice(-2)];
+            let template = entries[0];
+            let newest = '';
+            for (const variant of variants) {
+                const ids = getTimelineEntryTweetIds(variant).filter(id => ownItems.has(id)).sort(compareIds);
+                const last = ids.at(-1) || '';
+                if (compareIds(last, newest) > 0) { newest = last; template = variant; }
+            }
+            const canonical = JSON.parse(JSON.stringify(template));
+            canonical.entryId = stableId;
+            canonical.content.items = [
+                ...selectedIds.map(id => ownItems.get(id)),
+                ...otherItems.values()
+            ].map(item => {
+                const copy = JSON.parse(JSON.stringify(item));
+                const tweet = getTimelineItemTweet(copy?.item?.itemContent);
+                const id = String(tweet?.rest_id || tweet?.legacy?.id_str || '');
+                copy.entryId = stableId + '-tweet-' + id;
+                return copy;
+            });
+            const metadata = canonical.content.metadata ||= {};
+            const conversation = metadata.conversationMetadata ||= {};
+            const knownIds = new Set([rootId]);
+            for (const variant of variants) {
+                for (const id of variant.content.metadata?.conversationMetadata?.allTweetIds || []) {
+                    knownIds.add(String(id));
+                }
+            }
+            for (const id of [...ownItems.keys(), ...otherItems.keys()]) knownIds.add(id);
+            conversation.allTweetIds = [rootId, ...[...knownIds].filter(id => id !== rootId).sort(compareIds)];
+            replacements.set(rootId, canonical);
+            if (replyIds.length >= 2 || previous) {
+                cache.set(stableId, JSON.parse(JSON.stringify(canonical)));
+                ownLongConversationEntriesByProfile.set(profileUsername, cache);
+            }
+            if (entries.length !== 1 || JSON.stringify(entries[0]) !== JSON.stringify(canonical)) changed = true;
+            
+        }
+        const emitted = new Set();
+        for (const instruction of instructions) {
+            if (!Array.isArray(instruction?.entries)) continue;
+            instruction.entries = instruction.entries.flatMap(entry => {
+                const key = getOwnConversationKey(entry, profileUsername);
+                if (!replacements.has(key)) return [entry];
+                if (emitted.has(key)) return [];
+                emitted.add(key);
+                return [replacements.get(key)];
+            });
+        }
+        return changed;
+    }
+
+    function getShortThreadEntries(json) {
+        return getProfileTimelineInstructions(json).flatMap(instruction => [
+            ...(instruction?.entry ? [instruction.entry] : []),
+            ...(Array.isArray(instruction?.entries) ? instruction.entries : [])
+        ]);
+    }
+
+    function getShortThreadRoot(entry, profileUsername) {
+        if (!hasOwnOriginalRoot(entry, profileUsername)) return '';
+        const ids = entry?.content?.metadata?.conversationMetadata?.allTweetIds;
+        if (!Array.isArray(entry?.content?.items)) return '';
+        const rootId = String(ids[0] || '');
+        const hasOwnPrefix = getTimelineEntryItemContents(entry).some(content => {
+            const tweet = getTimelineItemTweet(content);
+            return String(tweet?.rest_id || tweet?.legacy?.id_str || '') !== rootId &&
+                getTimelineTweetUsername(tweet) === profileUsername &&
+                getTimelineTweetTarget(tweet, profileUsername) === profileUsername;
+        });
+        return hasOwnPrefix ? '' : rootId;
+    }
+
+    function shouldRepairShortOwnThreads(requestUrl) {
+        return isRepliesProfileTimelineRequest(requestUrl) &&
+            /^\/[A-Za-z0-9_]{1,15}\/all\/?$/.test(location.pathname) &&
+            isEnabled(userSettings.hideOtherMentionsInAll);
+    }
+
+    async function fetchShortOwnThreadDetails(json, requestUrl, requestInit) {
+        const match = location.pathname.match(/^\/([A-Za-z0-9_]{1,15})\/all\/?$/);
+        if (!match || typeof RepostFetch !== 'function') return [];
+        const profileUsername = match[1].toLowerCase();
+        const roots = [...new Set(getShortThreadEntries(json).filter(entry => {
+            const rootId = getShortThreadRoot(entry, profileUsername);
+            if (!rootId) return false;
+            const contents = getTimelineEntryItemContents(entry);
+            const ids = new Set(getTimelineEntryTweetIds(entry));
+            return contents.some(content => {
+                const parent = String(getTimelineItemTweet(content)?.legacy
+                    ?.in_reply_to_status_id_str || '');
+                return parent && !ids.has(parent);
+            });
+        }).map(entry => getShortThreadRoot(entry, profileUsername)))].slice(0, 4);
+        
+        const results = await Promise.all(roots.map(async rootId => {
+            try {
+                const url = buildTweetDetailUrl(requestUrl, rootId);
+                if (!url) return null;
+                const response = await RepostFetch.call(pageWindow, url, requestInit);
+                if (!response?.ok) {
+                    
+                    return null;
+                }
+                return { rootId, profileUsername, json: await response.json() };
+            }
+            catch (error) {
+                
+                return null;
+            }
+        }));
+        return results.filter(Boolean);
+    }
+
+    async function previewShortOwnThreadDetails(requestUrl, requestInit) {
+        try {
+            const response = await RepostFetch.call(pageWindow, requestUrl, requestInit);
+            if (!response?.ok) {
+                
+                return [];
+            }
+            return await fetchShortOwnThreadDetails(await response.json(), requestUrl, requestInit);
+        }
+        catch (error) {
+            
+            return [];
+        }
+    }
+
+    function getSingleSafeOwnReply(detailJson, rootId, profileUsername) {
+        const instructions = detailJson?.data
+            ?.threaded_conversation_with_injections_v2?.instructions;
+        if (!Array.isArray(instructions)) return null;
+        const candidates = new Map();
+        for (const instruction of instructions) {
+            const entries = [
+                ...(instruction?.entry ? [instruction.entry] : []),
+                ...(Array.isArray(instruction?.entries) ? instruction.entries : [])
+            ];
+            for (const entry of entries) {
+                const items = Array.isArray(entry?.content?.items)
+                    ? entry.content.items
+                    : entry?.content?.itemContent
+                        ? [{ entryId: entry.entryId, item: { itemContent: entry.content.itemContent } }]
+                        : [];
+                for (const item of items) {
+                    const tweet = getTimelineItemTweet(item?.item?.itemContent);
+                    const id = String(tweet?.rest_id || tweet?.legacy?.id_str || '');
+                    if (!id || id === rootId || getTimelineTweetUsername(tweet) !== profileUsername) continue;
+                    const target = getTimelineTweetTarget(tweet, profileUsername);
+                    if (target && target !== profileUsername) continue;
+                    if (String(tweet?.legacy?.conversation_id_str || '') !== rootId) continue;
+                    candidates.set(id, {
+                        id, item,
+                        parentId: String(tweet?.legacy?.in_reply_to_status_id_str || '')
+                    });
+                }
+            }
+        }
+        const reachable = new Set([rootId]);
+        let changed = true;
+        while (changed) {
+            changed = false;
+            for (const candidate of candidates.values()) {
+                if (!reachable.has(candidate.id) && reachable.has(candidate.parentId)) {
+                    reachable.add(candidate.id);
+                    changed = true;
+                }
+            }
+        }
+        const safeReplies = [...candidates.values()].filter(candidate => reachable.has(candidate.id));
+        
+        return safeReplies.length === 1 ? safeReplies[0] : null;
+    }
+
+    function mergeShortOwnThreadDetails(json, details, profileUsername) {
+        if (!Array.isArray(details) || !details.length) return false;
+        const entries = getShortThreadEntries(json);
+        const presentIds = new Set(entries.flatMap(getTimelineEntryTweetIds));
+        const repairedRoots = new Set();
+        let changed = false;
+        for (const detail of details) {
+            if (detail.profileUsername !== profileUsername || repairedRoots.has(detail.rootId)) continue;
+            const targets = entries.filter(entry => getShortThreadRoot(entry, profileUsername) === detail.rootId);
+            if (targets.length !== 1) continue;
+            const entry = targets[0];
+            const reply = getSingleSafeOwnReply(detail.json, detail.rootId, profileUsername);
+            if (!reply || presentIds.has(reply.id)) continue;
+            const items = entry.content.items;
+            const rootIndex = items.findIndex(item => {
+                const tweet = getTimelineItemTweet(item?.item?.itemContent);
+                return String(tweet?.rest_id || tweet?.legacy?.id_str || '') === detail.rootId;
+            });
+            if (rootIndex < 0) continue;
+            const item = JSON.parse(JSON.stringify(reply.item));
+            item.entryId = entry.entryId + '-tweet-' + reply.id;
+            items.splice(rootIndex + 1, 0, item);
+            const ids = entry.content.metadata.conversationMetadata.allTweetIds;
+            if (!ids.some(id => String(id) === reply.id)) ids.splice(1, 0, reply.id);
+            presentIds.add(reply.id);
+            repairedRoots.add(detail.rootId);
+            changed = true;
+            
+        }
+        return changed;
+    }
+
     function isStandaloneProfileMentionEntry(
         entry,
         profileUsername
@@ -4676,8 +5775,10 @@
 
         return Boolean(
             tweetId &&
+            !deletedNativeMentionIds.has(tweetId) &&
             conversationId === tweetId &&
             !legacy?.in_reply_to_status_id_str &&
+            Number(legacy?.reply_count || 0) === 0 &&
             targetUsername &&
             targetUsername !== profileUsername &&
             getTimelineTweetUsername(tweet) === profileUsername &&
@@ -4692,9 +5793,12 @@
         originalsJson
     ) {
         const match = location.pathname.match(
-            /^\/([A-Za-z0-9_]{1,15})\/with_replies\/?$/
+            /^\/([A-Za-z0-9_]{1,15})\/(?:all|with_replies)\/?$/
         );
-        if (!match) return false;
+        if (!match) {
+            
+            return false;
+        }
 
         const profileUsername = match[1].toLowerCase();
         const repliesInstructions =
@@ -4702,10 +5806,13 @@
         const originalsInstructions =
             getProfileTimelineInstructions(originalsJson);
 
+        
+
         if (
             !repliesInstructions.length ||
             !originalsInstructions.length
         ) {
+            
             return false;
         }
 
@@ -4716,9 +5823,22 @@
                     instruction.type === 'TimelineAddEntries'
             );
 
-        if (!repliesAddEntries) return false;
+        if (!repliesAddEntries) {
+            
+            return false;
+        }
+
+        const replyItemTemplate =
+            repliesAddEntries.entries.find(
+                entry =>
+                    entry?.content?.entryType ===
+                        'TimelineTimelineItem' &&
+                    entry?.content?.itemContent?.itemType ===
+                        'TimelineTweet'
+            );
 
         const existingIds = new Set();
+        const repliedConversationRootIds = new Set();
         for (const instruction of repliesInstructions) {
             const entries = [];
             if (instruction?.entry) entries.push(instruction.entry);
@@ -4726,6 +5846,23 @@
                 entries.push(...instruction.entries);
             }
             for (const entry of entries) {
+                const conversationIds =
+                    entry?.content
+                        ?.metadata
+                        ?.conversationMetadata
+                        ?.allTweetIds;
+
+                if (
+                    entry?.content?.displayType ===
+                        'VerticalConversation' &&
+                    Array.isArray(conversationIds) &&
+                    conversationIds.length > 1
+                ) {
+                    repliedConversationRootIds.add(
+                        String(conversationIds[0] || '')
+                    );
+                }
+
                 for (const id of getTimelineEntryTweetIds(entry)) {
                     existingIds.add(id);
                 }
@@ -4744,7 +5881,13 @@
                 }
 
                 const ids = getTimelineEntryTweetIds(entry);
-                if (!ids.length || ids.some(id => existingIds.has(id))) {
+                if (
+                    !ids.length ||
+                    ids.some(id =>
+                        existingIds.has(id) ||
+                        repliedConversationRootIds.has(id)
+                    )
+                ) {
                     continue;
                 }
 
@@ -4756,10 +5899,30 @@
                     clonedEntry = entry;
                 }
 
+                clonedEntry.entryId =
+                    'standalone-mention-' + ids[0];
+
+                if (
+                    replyItemTemplate?.content?.clientEventInfo &&
+                    clonedEntry?.content
+                ) {
+                    try {
+                        clonedEntry.content.clientEventInfo =
+                            JSON.parse(JSON.stringify(
+                                replyItemTemplate
+                                    .content
+                                    .clientEventInfo
+                            ));
+                    }
+                    catch (e) {}
+                }
+
                 standaloneEntries.push(clonedEntry);
                 for (const id of ids) existingIds.add(id);
             }
         }
+
+        
 
         if (!standaloneEntries.length) return false;
 
@@ -4771,12 +5934,19 @@
 
         const targetEntries = repliesAddEntries.entries;
 
+        
+
         for (const standaloneEntry of standaloneEntries) {
             const standaloneTime =
                 getTimelineEntryNewestTime(standaloneEntry);
             let insertIndex = targetEntries.findIndex(entry => {
                 const cursorType = entry?.content?.cursorType;
-                if (cursorType) return false;
+                if (
+                    cursorType ||
+                    isPinnedTimelineEntry(entry)
+                ) {
+                    return false;
+                }
                 const entryTime = getTimelineEntryNewestTime(entry);
                 return Boolean(
                     standaloneTime &&
@@ -4796,11 +5966,66 @@
                 insertIndex = targetEntries.length;
             }
 
+            let previousSortIndex = null;
+
+            for (let i = insertIndex - 1; i >= 0; i--) {
+                const value = String(
+                    targetEntries[i]?.sortIndex || ''
+                );
+                if (/^\d+$/.test(value)) {
+                    previousSortIndex = BigInt(value);
+                    break;
+                }
+            }
+
+            if (previousSortIndex !== null) {
+                let allocatedSortIndex =
+                    previousSortIndex - 1n;
+
+                standaloneEntry.sortIndex =
+                    allocatedSortIndex.toString();
+
+                for (
+                    let i = insertIndex;
+                    i < targetEntries.length;
+                    i++
+                ) {
+                    const entry = targetEntries[i];
+                    if (entry?.content?.cursorType) break;
+
+                    const value = String(entry?.sortIndex || '');
+                    if (!/^\d+$/.test(value)) continue;
+
+                    const currentSortIndex = BigInt(value);
+                    if (currentSortIndex < allocatedSortIndex) {
+                        break;
+                    }
+
+                    allocatedSortIndex -= 1n;
+                    entry.sortIndex =
+                        allocatedSortIndex.toString();
+                }
+            }
+
             targetEntries.splice(
                 insertIndex,
                 0,
                 standaloneEntry
             );
+        }
+
+        
+
+        
+
+        for (const entry of standaloneEntries) {
+            for (const id of getTimelineEntryTweetIds(entry)) {
+                standaloneMentionIds.add(id);
+                standaloneMentionProfiles.set(
+                    id,
+                    profileUsername
+                );
+            }
         }
 
         return true;
@@ -5060,150 +6285,12 @@
         }
     }
 
-    function rememberOwnLongConversationEntries(
-        instructions,
-        profileUsername
-    ) {
-        if (!profileUsername) return false;
-
-        const rememberedEntries = new Map();
-        let normalizedEntryId = false;
-
-        for (const instruction of instructions) {
-            if (!Array.isArray(instruction?.entries)) {
-                continue;
-            }
-
-            for (const entry of instruction.entries) {
-                const allTweetIds =
-                    entry?.content
-                        ?.metadata
-                        ?.conversationMetadata
-                        ?.allTweetIds;
-
-                if (
-                    !Array.isArray(allTweetIds) ||
-                    allTweetIds.length < 6
-                ) {
-                    continue;
-                }
-
-                const rootTweetId =
-                    String(allTweetIds[0] || '');
-
-                const ownsOriginalRoot =
-                    getTimelineEntryItemContents(entry)
-                        .some(itemContent => {
-                            const tweet =
-                                getTimelineItemTweet(itemContent);
-
-                            const tweetId = String(
-                                tweet?.rest_id ||
-                                tweet?.legacy?.id_str ||
-                                ''
-                            );
-
-                            const conversationId = String(
-                                tweet?.legacy
-                                    ?.conversation_id_str ||
-                                ''
-                            );
-
-                            const parentId = String(
-                                tweet?.legacy
-                                    ?.in_reply_to_status_id_str ||
-                                ''
-                            );
-
-                            return (
-                                tweetId === rootTweetId &&
-                                conversationId === rootTweetId &&
-                                !parentId &&
-                                getTimelineTweetUsername(tweet) ===
-                                    profileUsername
-                            );
-                        });
-
-                if (!ownsOriginalRoot) continue;
-
-                const stableEntryId =
-                    'profile-conversation-' +
-                    rootTweetId;
-
-                if (entry.entryId !== stableEntryId) {
-                    entry.entryId = stableEntryId;
-                    normalizedEntryId = true;
-                }
-
-                const entryId = stableEntryId;
-
-                if (!entryId) continue;
-
-                try {
-                    rememberedEntries.set(
-                        entryId,
-                        JSON.parse(JSON.stringify(entry))
-                    );
-                }
-                catch (e) {
-                    rememberedEntries.set(entryId, entry);
-                }
-            }
-        }
-
-        if (rememberedEntries.size) {
-            ownLongConversationEntriesByProfile.set(
-                profileUsername,
-                rememberedEntries
-            );
-        }
-
-        return normalizedEntryId;
+    function rememberOwnLongConversationEntries(instructions, profileUsername) {
+        return reconcileOwnConversationEntries(instructions, profileUsername);
     }
 
-    function mergeRememberedOwnLongConversations(
-        instructions,
-        profileUsername
-    ) {
-        const rememberedEntries =
-            ownLongConversationEntriesByProfile.get(
-                profileUsername
-            );
-
-        if (!rememberedEntries?.size) return false;
-
-        const targetInstruction = instructions.find(
-            instruction =>
-                Array.isArray(instruction?.entries)
-        );
-
-        if (!targetInstruction) return false;
-
-        const existingEntryIds = new Set(
-            targetInstruction.entries
-                .map(entry => String(entry?.entryId || ''))
-                .filter(Boolean)
-        );
-
-        const additions = [];
-
-        for (const [entryId, entry] of rememberedEntries) {
-            if (existingEntryIds.has(entryId)) continue;
-
-            try {
-                additions.push(
-                    JSON.parse(JSON.stringify(entry))
-                );
-            }
-            catch (e) {
-                additions.push(entry);
-            }
-        }
-
-        if (!additions.length) return false;
-
-        targetInstruction.entries.unshift(...additions);
-        return true;
+    function mergeRememberedOwnLongConversations(instructions, profileUsername) {
+        return reconcileOwnConversationEntries(instructions, profileUsername);
     }
 
     function isPinnedTimelineEntry(entry) {
@@ -5510,7 +6597,7 @@
             });
     }
 
-    function filterAllTimelineJson(json, requestUrl = '') {
+    function filterAllTimelineJson(json, requestUrl = '', shortThreadDetails = []) {
         const match =
             location.pathname.match(
                 /^\/([A-Za-z0-9_]{1,15})\/all\/?$/
@@ -5564,6 +6651,11 @@
                 profileUsername
             )
         ) {
+            changed = true;
+        }
+
+        if (match && isEnabled(userSettings.hideOtherMentionsInAll) &&
+            mergeShortOwnThreadDetails(json, shortThreadDetails, profileUsername)) {
             changed = true;
         }
 
@@ -5676,12 +6768,23 @@
                     profileUsername
                 );
 
-                rememberTimelineEntryTweetIds(
-                    entry,
-                    rememberedTweetIds
-                );
-
                 if (keepOwnOriginalRoot) {
+                    // Keep the whole conversation module so the DOM filter
+                    // can hide only the external-mention branch. Remembering
+                    // every ID here used to hide the owner's safe self-reply
+                    // prefix as well (A -> own B -> other C -> own D).
+                    const moduleTweetIds = new Set();
+                    rememberTimelineEntryTweetIds(
+                        entry,
+                        moduleTweetIds
+                    );
+
+                    
+
+                    for (const tweetId of moduleTweetIds) {
+                        rememberedTweetIds.delete(tweetId);
+                    }
+
                     const rootTweetId = String(
                         entry?.content
                             ?.metadata
@@ -5697,6 +6800,12 @@
                             authenticatedUsername
                         ).add(rootTweetId);
                     }
+                }
+                else {
+                    rememberTimelineEntryTweetIds(
+                        entry,
+                        rememberedTweetIds
+                    );
                 }
 
                 return keepOwnOriginalRoot;
@@ -5722,6 +6831,9 @@
             return value;
         }
 
+        
+        
+
         if (typeof value === 'string') {
             const cacheKey =
                 property === 'responseText'
@@ -5739,14 +6851,26 @@
 
             try {
                 const json = JSON.parse(value);
+                let changed = filterAllTimelineJson(
+                    json,
+                    xhr.__rtUrl,
+                    xhr.__shortOwnThreadDetails
+                );
 
-                xhr[cacheKey] =
-                    filterAllTimelineJson(
+                if (
+                    xhr.__standaloneMentionOriginalsJson &&
+                    mergeStandaloneMentionsIntoReplies(
                         json,
-                        xhr.__rtUrl
+                        xhr.__standaloneMentionOriginalsJson
                     )
-                        ? JSON.stringify(json)
-                        : value;
+                ) {
+                    changed = true;
+                    
+                }
+
+                xhr[cacheKey] = changed
+                    ? JSON.stringify(json)
+                    : value;
 
                 return xhr[cacheKey];
             }
@@ -5758,8 +6882,16 @@
         if (value && typeof value === 'object') {
             filterAllTimelineJson(
                 value,
-                xhr.__rtUrl
+                xhr.__rtUrl,
+                xhr.__shortOwnThreadDetails
             );
+            if (xhr.__standaloneMentionOriginalsJson) {
+                const merged = mergeStandaloneMentionsIntoReplies(
+                    value,
+                    xhr.__standaloneMentionOriginalsJson
+                );
+                
+            }
         }
 
         return value;
@@ -5813,16 +6945,37 @@
 
     if (RepostXHR) {
 
-        installAllTimelineResponseFilter(
+        const responseFilterInstalled =
+            installAllTimelineResponseFilter(
             'response'
         );
 
-        installAllTimelineResponseFilter(
+        const responseTextFilterInstalled =
+            installAllTimelineResponseFilter(
             'responseText'
         );
 
+        
+
         const originalRepostOpen =
             RepostXHR.prototype.open;
+
+        const originalRepostAddEventListener =
+            RepostXHR.prototype.addEventListener;
+
+        RepostXHR.prototype.addEventListener =
+            function (type, listener, options) {
+                if (isRepliesProfileTimelineRequest(this.__rtUrl)) {
+                    
+                }
+
+                return originalRepostAddEventListener.call(
+                    this,
+                    type,
+                    listener,
+                    options
+                );
+            };
 
         RepostXHR.prototype.open =
             function (
@@ -5832,6 +6985,19 @@
             ) {
                 this.__rtUrl =
                     url;
+                this.__rtRequestHeaders = {};
+
+                if (isRepliesProfileTimelineRequest(url)) {
+                    
+                }
+
+                if (String(url || '').includes('/TweetDetail?')) {
+                    
+                }
+
+                rememberOriginalsTimelineOperationId(
+                    url
+                );
 
                 return originalRepostOpen.call(
                     this,
@@ -5841,11 +7007,63 @@
                 );
             };
 
+        const originalRepostSetRequestHeader =
+            RepostXHR.prototype.setRequestHeader;
+
+        RepostXHR.prototype.setRequestHeader =
+            function (name, value) {
+                const key = String(name || '');
+
+                if (key && this.__rtRequestHeaders) {
+                    const oldValue =
+                        this.__rtRequestHeaders[key];
+                    this.__rtRequestHeaders[key] = oldValue
+                        ? oldValue + ', ' + String(value)
+                        : String(value);
+                }
+
+                return originalRepostSetRequestHeader.call(
+                    this,
+                    name,
+                    value
+                );
+            };
+
         const originalRepostSend =
             RepostXHR.prototype.send;
 
         RepostXHR.prototype.send =
             function (...args) {
+                const deletedId=getDeletedMentionRequestId(this.__rtUrl,args[0]);
+                if (deletedId) this.addEventListener('load',()=>{
+                    if (this.status<200 || this.status>=300) return;
+                    try {
+                        const json=this.responseType==='json' ? this.response : JSON.parse(this.responseText || '{}');
+                        applySuccessfulMentionDeletion(deletedId,json);
+                    }
+                    catch (_) {}
+                },{once:true});
+
+                if (isRepliesProfileTimelineRequest(this.__rtUrl)) {
+                    
+                }
+
+                rememberStandaloneRequest(this.__rtUrl,this.__rtUrl,{
+                    headers:this.__rtRequestHeaders,credentials:'include'
+                });
+                const originalsJsonPromise =
+                    shouldAddStandaloneMentionsToReplies(
+                        this.__rtUrl || ''
+                    )
+                        ? fetchOriginalsTimelineForReplies(
+                            this.__rtUrl,
+                            this.__rtUrl,
+                            {
+                                headers: this.__rtRequestHeaders,
+                                credentials: 'include'
+                            }
+                        )
+                        : null;
 
                 if (
                     typeof this.__rtUrl === 'string' &&
@@ -5923,10 +7141,27 @@
                     );
                 }
 
-                return originalRepostSend.apply(
-                    this,
-                    args
-                );
+                const shortThreadPromise = shouldRepairShortOwnThreads(this.__rtUrl)
+                    ? previewShortOwnThreadDetails(this.__rtUrl, {
+                        headers: this.__rtRequestHeaders,
+                        credentials: 'include'
+                    }) : null;
+
+                if (originalsJsonPromise || shortThreadPromise) {
+                    Promise.all([
+                        originalsJsonPromise,
+                        shortThreadPromise
+                    ]).then(([originalsJson, shortThreadDetails]) => {
+                        this.__shortOwnThreadDetails = shortThreadDetails || [];
+                        
+                        this.__standaloneMentionOriginalsJson =
+                            originalsJson;
+                        originalRepostSend.apply(this, args);
+                    });
+                    return undefined;
+                }
+
+                return originalRepostSend.apply(this, args);
             };
     }
 
@@ -5936,10 +7171,13 @@
     function fetchOriginalsTimelineForReplies(
         requestUrl,
         requestInput,
-        requestInit
+        requestInit,
+        requestProfile = getStandaloneRequestProfile()
     ) {
         const originalsUrl =
             buildOriginalsTimelineUrl(requestUrl);
+
+        
 
         if (!originalsUrl || typeof RepostFetch !== 'function') {
             return Promise.resolve(null);
@@ -5970,9 +7208,16 @@
             originalsUrl,
             init
         ).then(response => {
+            
             if (!response?.ok) return null;
-            return response.json();
-        }).catch(() => null);
+            return response.json().then(json=>{
+                registerStandaloneOriginals(json,requestProfile);
+                return json;
+            });
+        }).catch(error => {
+            
+            return null;
+        });
     }
 
     if (typeof RepostFetch === 'function') {
@@ -5983,6 +7228,19 @@
                         ? args[0]
                         : args[0]?.url || '';
 
+                if (isRepliesProfileTimelineRequest(requestUrl)) {
+                    
+                }
+
+                if (String(requestUrl).includes('/TweetDetail?')) {
+                    
+                }
+
+                rememberOriginalsTimelineOperationId(
+                    requestUrl
+                );
+
+                rememberStandaloneRequest(requestUrl,args[0],args[1]);
                 const originalsJsonPromise =
                     shouldAddStandaloneMentionsToReplies(
                         requestUrl
@@ -5994,11 +7252,25 @@
                         )
                         : null;
 
+                let deletionIdPromise=null;
+                if (/\/DeleteTweet(?:\?|$)/.test(String(requestUrl))) {
+                    const body=args[1]?.body;
+                    deletionIdPromise=body!==undefined
+                        ? Promise.resolve(getDeletedMentionRequestId(requestUrl,body))
+                        : args[0] instanceof pageWindow.Request
+                            ? args[0].clone().text().then(text=>getDeletedMentionRequestId(requestUrl,text)).catch(()=>'')
+                            : Promise.resolve('');
+                }
                 const response =
                     await RepostFetch.apply(
                         this,
                         args
                     );
+
+                if (deletionIdPromise && response.ok) {
+                    Promise.all([deletionIdPromise,response.clone().json()])
+                        .then(([id,json])=>applySuccessfulMentionDeletion(id,json)).catch(()=>{});
+                }
 
                 if (isProfileMetadataRequest(requestUrl)) {
                     try {
@@ -6029,7 +7301,18 @@
                     filteredJson =
                         JSON.parse(originalText);
 
-                    let changed = false;
+                    const shortThreadDetails = shouldRepairShortOwnThreads(requestUrl)
+                        ? await fetchShortOwnThreadDetails(
+                            filteredJson, requestUrl,
+                            args[0] instanceof pageWindow.Request
+                                ? { headers: args[0].headers, credentials: args[0].credentials, ...args[1] }
+                                : args[1]
+                        ) : [];
+                    let changed = filterAllTimelineJson(
+                        filteredJson,
+                        requestUrl,
+                        shortThreadDetails
+                    );
 
                     if (originalsJsonPromise) {
                         const originalsJson =
@@ -6044,15 +7327,6 @@
                         ) {
                             changed = true;
                         }
-                    }
-
-                    if (
-                        filterAllTimelineJson(
-                            filteredJson,
-                            requestUrl
-                        )
-                    ) {
-                        changed = true;
                     }
 
                     if (!changed) {
@@ -6079,12 +7353,14 @@
                         ) {
                             if (property === 'json') {
                                 return async function () {
+                                    
                                     return filteredJson;
                                 };
                             }
 
                             if (property === 'text') {
                                 return async function () {
+                                    
                                     return filteredText;
                                 };
                             }
@@ -6109,6 +7385,8 @@
         refreshRepostTimestamps,
         1000
     );
+
+
 
     // ============================================================
     // React onClick handler
