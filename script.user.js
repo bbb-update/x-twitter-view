@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X - Default All + Legacy Media
 // @namespace    x-profile-media-control.pub
-// @version      3.2.0
+// @version      3.2.1
 // @author       bbb
 // @description  Default profile to All, restore legacy mixed Media, add Media/Likes shortcut buttons, SPA navigation
 // @match        https://x.com/*
@@ -2072,6 +2072,11 @@
         }
     }
 
+    function getSettingsPopupAccentColor(popup) {
+        const selected = popup.querySelector('input[name="x-settings-color"]:checked');
+        return accentColors[Number(selected?.value)] || getAccentColor();
+    }
+
     function applySettingsPopupTheme() {
         const popup =
             document.querySelector(
@@ -2116,6 +2121,10 @@
                     : base.border;
         }
 
+        for (const checkbox of popup.querySelectorAll('input[type="checkbox"]')) {
+            checkbox.style.accentColor = getSettingsPopupAccentColor(popup);
+        }
+
         const save =
             popup.querySelector(
                 '.x-settings-save'
@@ -2123,10 +2132,10 @@
 
         if (save) {
             save.style.background =
-                getAccentColor();
+                getSettingsPopupAccentColor(popup);
 
             save.style.borderColor =
-                getAccentColor();
+                getSettingsPopupAccentColor(popup);
 
             save.style.color =
                 getAccentTextColor();
