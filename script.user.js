@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X - Default All + Legacy Media
 // @namespace    x-profile-media-control.pub
-// @version      3.2.1
+// @version      4.0.0
 // @author       bbb
 // @description  Default profile to All, restore legacy mixed Media, add Media/Likes shortcut buttons, SPA navigation
 // @match        https://x.com/*
@@ -16,6 +16,1117 @@
 
 (function () {
     'use strict';
+
+    // ============================================================
+    // ★ USER SETTINGS ★
+    //
+    // 以下の値は初回インストール時のデフォルト設定です。
+    // 設定ボタンから一度保存すると、保存された設定が優先されます。
+    //
+    // The values below are the defaults used on first install.
+    // Once saved from the Settings button, the saved settings take priority.
+    // ============================================================
+
+    // プロフの基本タブを「すべて」に / Set default profile tab to “All”
+    const DEFAULT_OPEN_PROFILE_FROM_ALL = 'O';
+
+    // メディアの基本タブを「写真」に / Set default media tab to “Photos”
+    const DEFAULT_OPEN_MEDIA_FROM_PHOTO = 'X';
+
+    // 動画タブをグリッド表示 / Show Videos tab as a grid
+    const DEFAULT_VIDEO_TAB_GRID = 'X';
+
+    // ライブ配信タブを非表示 / Hide Live tab from media navigation
+    const DEFAULT_HIDE_LIVE_STREAMS = 'X';
+
+    // 写真・動画の個別ボタンを表示 / Show Photos・Videos buttons
+    const DEFAULT_SHOW_MEDIA_BUTTONS = 'O';
+
+    // いいね欄への移動ボタンを表示 / Show Likes navigation button
+    const DEFAULT_SHOW_LIKES_BUTTON = 'O';
+
+    // ============================================================
+
+    // 「すべて」で他者宛の返信を隠す / Hide replies to others in “All”
+    const DEFAULT_HIDE_OTHER_MENTIONS_IN_ALL = 'O';
+
+    // フォロー中の人宛の返信も隠す / Hide replies to followed users
+    const DEFAULT_HIDE_FOLLOWED_MENTIONS_IN_ALL = 'X';
+
+    // 返信を隠したポストに目印 / Mark posts with hidden replies
+    const DEFAULT_SHOW_HIDDEN_REPLY_MARKER = 'O';
+
+    // ホームで未フォロー宛の返信を隠す / Hide replies to non-follows in Home
+    const DEFAULT_HIDE_UNFOLLOWED_MENTIONS_IN_HOME = 'X';
+
+    // ============================================================
+
+    // DM・フォローボタンの位置を変更 / Reposition DM & Follow buttons
+    const DEFAULT_MOVE_PROFILE_ACTIONS = 'O';
+
+    // ポスト内のメディアをグリッドに / Show post media in a grid
+    const DEFAULT_REVERT_MEDIA_CAROUSEL = 'X';
+
+    // リポスト（リツイート）時刻表示 / Show repost (retweet) Timestamp
+    const DEFAULT_SHOW_REPOST_TIMESTAMP = 'X';
+
+    // 表示言語 / Language
+    const DEFAULT_MEDIA_BUTTON_LANGUAGE = 'J';
+
+    // ============================================================
+    // ボタンのポイントカラー / Button accent color
+    //
+    // 1 = Blue   #1d9bf0
+    // 2 = Yellow #ffd400
+    // 3 = Pink   #f91880
+    // 4 = Purple #7856ff
+    // 5 = Orange #ff7a00
+    // 6 = Green  #00ba7c
+    //
+    const DEFAULT_BUTTON_COLOR_THEME = 1;
+    //
+    // ============================================================
+
+
+    function resolveModernXRouter(force=false) {
+        if (!force&&modernRelayRuntime?.router?.navigate) return modernRelayRuntime.router;
+        function candidate(value) {
+            for (const item of [value,value?.router,value?.value,value?.context?.router]) {
+                if (typeof item?.navigate==='function' && typeof item?.buildLocation==='function' && item.options && (item.state || item.latestLocation)) return item;
+            }
+            return null;
+        }
+        const roots=[document.querySelector('main'),document.querySelector('nav'),document.body,...document.querySelectorAll('main [role="tablist"], main article')].filter(Boolean).slice(0,8);
+        for (const element of roots) {
+            const router=modernXProps(element,(props,fiber)=>{
+                let result=candidate(props.router)||candidate(props.value);
+                for(let context=fiber.dependencies?.firstContext,j=0;!result&&context&&j<30;context=context.next,j++) result=candidate(context.memoizedValue);
+                return result;
+            },160);
+            if(router){if(modernRelayRuntime)modernRelayRuntime.router=router;return router;}
+        }
+        return null;
+    }
+
+    const nativeHomeHidden=new Set();
+    let nativeHomeFollowSource=null,nativeHomeFollowAt=0;
+    function indexNativeHomeRelationships() {
+        const source=modernXSource();if (!source?.getRecordIDs || (nativeHomeFollowSource===source && Date.now()-nativeHomeFollowAt<3000)) return;
+        nativeHomeFollowSource=source;nativeHomeFollowAt=Date.now();
+        const pointer=value=>value?.__ref ? source.get(value.__ref) : value;
+        for (const id of source.getRecordIDs()) {
+            const user=source.get(id);if (user?.__typename!=='User') continue;
+            const core=pointer(user.core) || pointer(user.legacy),relationship=pointer(user.relationship_perspectives);
+            if (core?.screen_name && typeof relationship?.following==='boolean') followingByUsername.set(core.screen_name.toLowerCase(),relationship.following);
+        }
+    }
+    function refreshNativeHomeReplies() {
+        if (!isNewXUi()) return;
+        const active=/^\/home\/?$/.test(modernXBackgroundLocation().pathname) && isEnabled(userSettings.hideUnfollowedMentionsInHome),desired=new Set();
+        if (active) {
+            const viewer=(modernXViewerHandle() || getAuthenticatedUsername()).toLowerCase();
+            if (viewer) {
+                loadFollowingCache(viewer);indexNativeHomeRelationships();
+                for (const root of document.querySelectorAll('[data-cpft-timeline^="urt:home:"]')) for (const row of root.querySelectorAll('ul > li[data-index]')) {
+                    const tweets=[...row.querySelectorAll('article[data-testid="tweet"]')].filter(node=>!node.querySelector('article')).map(nativeProfileTweetInfo).filter(Boolean);
+                    let hide=false,external='';
+                    for (let index=0;index<tweets.length;index++) {
+                        const tweet=tweets[index],previous=tweets[index-1];if (tweet.repost) continue;
+                        let target=tweet.target;
+                        if (!target && previous && previous.author!==tweet.author) target=previous.author;
+                        if (target && target!==tweet.author && target!==viewer) external=target;
+                        if ((!target || target===tweet.author) && external) target=external;
+                        if (!target || target===viewer || target===tweet.author) continue;
+                        const following=followingByUsername.get(target);
+                        if (following===false) {hide=true;break;}
+                        if (following===undefined) {
+                            const link=[...row.querySelectorAll('a[href]')].find(node=>{try {return new URL(node.getAttribute('href'),location.href).pathname.toLowerCase()==='/'+target;} catch (_) {return false;}});
+                            if (typeof requestFollowLookup==='function') requestFollowLookup(target,link);
+                        }
+                    }
+                    if (hide) for (const child of row.children) desired.add(child);
+                }
+            }
+        }
+        for (const cell of nativeHomeHidden) if (!desired.has(cell) || !cell.isConnected) {cell.classList.remove('x-native-home-reply-hidden');nativeHomeHidden.delete(cell);}
+        for (const cell of desired) {if (!cell.classList.contains('x-native-home-reply-hidden')) cell.classList.add('x-native-home-reply-hidden');nativeHomeHidden.add(cell);}
+        if (!document.getElementById('x-native-home-reply-style')) {const style=document.createElement('style');style.id='x-native-home-reply-style';style.textContent='.x-native-home-reply-hidden{display:none!important}';(document.head || document.documentElement).appendChild(style);}
+        for (const root of document.querySelectorAll('[data-cpft-timeline^="urt:home:"]')) for (const list of root.querySelectorAll(':scope > ul')) updateNativeRowSizes(list,'.x-native-home-reply-hidden');
+    }
+
+    function cycleUnifiedMediaMode(username) {
+        const current=unifiedMediaLocation(),key=modernXViewerHandle().toLowerCase()+':'+username.toLowerCase();
+        const mode=/\/media\/?$/.test(current.pathname)?unifiedMediaStates.get(key)?.mode||unifiedMediaIntent(username)||new URLSearchParams(current.search).get('filter')||'mixed':'mixed';
+        const modes=isEnabled(userSettings.hideLiveStreams)?['photo','video']:['photo','video','live'];
+        return modes[(modes.indexOf(mode)+1)%modes.length];
+    }
+    function updateUnifiedLiveMenu(menu) {
+        if(!menu)return;
+        for(const item of menu.querySelectorAll('[role="menuitemradio"]')) {
+            if(!/ライブ|Live|라이브|直播/i.test(item.textContent))continue;
+            if(isEnabled(userSettings.hideLiveStreams)){item.setAttribute('data-x-hidden-live','');if(item.style.display!=='none')item.style.setProperty('display','none','important');}
+            else if(item.hasAttribute('data-x-hidden-live')){item.removeAttribute('data-x-hidden-live');item.style.removeProperty('display');}
+        }
+    }
+    function interceptUnifiedMediaPress(event) {
+        if(event.button!==0||event.metaKey||event.altKey||!isNewXUi())return;
+        const ctrlShift=event.ctrlKey&&event.shiftKey;if((event.ctrlKey||event.shiftKey)&&!ctrlShift)return;
+        const tab=event.target?.closest?.('[role="tab"]'),list=tab?.closest('[role="tablist"]');
+        if(tab&&list?.closest('main')&&tab===[...list.querySelectorAll('[role="tab"]')].at(-1)&&unifiedMediaProfile()) {
+            const current=/\/media\/?$/.test(unifiedMediaLocation().pathname);
+            if(ctrlShift||!isEnabled(userSettings.openMediaFromPhoto)||!current){event.preventDefault();event.stopImmediatePropagation();}
+        }
+    }
+    document.addEventListener('pointerdown',interceptUnifiedMediaPress,true);
+    document.addEventListener('mousedown',interceptUnifiedMediaPress,true);
+    document.addEventListener('click',event=>{
+        if(event.defaultPrevented||event.button!==0||event.metaKey||event.altKey||!isNewXUi())return;
+        const ctrlShift=event.ctrlKey&&event.shiftKey;if((event.ctrlKey||event.shiftKey)&&!ctrlShift)return;
+        const tab=event.target?.closest?.('[role="tab"]'),list=tab?.closest('[role="tablist"]');
+        const match=unifiedMediaLocation().pathname.match(/^\/([a-z0-9_]{1,15})(?:\/(?:all|media|with_replies|reposts|highlights|likes))?\/?$/i);
+        if(!match||!isProfileUsername(match[1]))return;
+        if(tab&&list?.closest('main')) {
+            const tabs=[...list.querySelectorAll('[role="tab"]')];
+            if(tab===tabs[0]&&!/\/all\/?$/.test(unifiedMediaLocation().pathname)&&isEnabled(userSettings.openProfileFromAll)){event.preventDefault();event.stopImmediatePropagation();navigate('/'+match[1]+'/all');}
+            else if(tab===tabs.at(-1)) {
+                const current=/\/media\/?$/.test(unifiedMediaLocation().pathname);
+                if(current&&isEnabled(userSettings.openMediaFromPhoto)&&!ctrlShift)return;
+                event.preventDefault();event.stopImmediatePropagation();
+                navigate('/'+match[1]+'/media',ctrlShift?'?filter='+cycleUnifiedMediaMode(match[1]):current?'?view=mixed':'');
+            }
+            return;
+        }
+        if(ctrlShift){const link=event.target?.closest?.('a[href]');if(link){try{const target=new URL(link.getAttribute('href'),location.href);if(target.origin===location.origin&&target.pathname.toLowerCase()==='/'+match[1].toLowerCase()+'/media'){event.preventDefault();event.stopImmediatePropagation();navigate(target.pathname,'?filter='+cycleUnifiedMediaMode(match[1]));}}catch(_){}}}
+    },true);
+
+    const modernAllHidden = new Set();
+    const nativeAllMarkers = new Map();
+    function nativeProfileTweetInfo(article) {
+        const cell=article.closest('[data-navigation-stop][data-href]');
+        if (!cell || article.closest('[data-slot="embedded-tweet-frame"]')) return null;
+        const id=cell.getAttribute('data-href')?.match(/\/status\/(\d+)/)?.[1];if (!id) return null;
+        const avatar=[...article.querySelectorAll('img[alt^="@"]')].find(node=>!node.closest('[data-slot="embedded-tweet-frame"]'));
+        const author=(avatar?.getAttribute('alt') || '').replace(/^@/,'').toLowerCase();
+        const context=article.querySelector('[data-x-reply-context]');
+        const text=article.querySelector('[data-testid="tweetText"]');
+        let target='';
+        try {const targets=[...context?.querySelectorAll('a[href]') || []].map(link=>new URL(link.getAttribute('href'),location.origin).pathname.match(/^\/([a-z0-9_]{1,15})\/?$/i)?.[1]?.toLowerCase()).filter(Boolean);target=targets.find(name=>name!==author) || targets[0] || '';} catch (_) {}
+        if (!target) target=replyTargets.get(id) || text?.textContent.trim().match(/^@([a-z0-9_]{1,15})(?:\s|$)/i)?.[1]?.toLowerCase() || '';
+        const repost=Boolean(cell.querySelector('[data-testid="socialContext"] svg[data-icon^="icon-repost"]'));
+        return {id,cell,author,target,repost,reply:Boolean(context || replyParentIds.has(id))};
+    }
+    function refreshNativeAllReplies() {
+        if (!isNewXUi()) return;
+        const profile=modernXBackgroundLocation().pathname.match(/^\/([a-z0-9_]{1,15})\/all\/?$/i)?.[1]?.toLowerCase();
+        const active=Boolean(profile && isEnabled(userSettings.hideOtherMentionsInAll));
+        const desired=new Set(),marked=new Map();
+        if (active) {
+            const viewer=modernXViewerHandle().toLowerCase();
+            for (const root of document.querySelectorAll('[data-cpft-timeline^="urt:profile-all:"]')) {
+                for (const row of root.querySelectorAll('ul > li[data-index]')) {
+                    const tweets=[...row.querySelectorAll('article[data-testid="tweet"]')].filter(node=>!node.querySelector('article')).map(nativeProfileTweetInfo).filter(Boolean);
+                    for (let i=1;i<tweets.length;i++) {
+                        const tweet=tweets[i],previous=tweets[i-1];
+                        if (!tweet.repost) {tweet.reply=true;if (!tweet.target && previous.author && previous.author!==tweet.author) tweet.target=previous.author;}
+                    }
+                    const outgoing=tweets.find(tweet=>tweet.author===profile && !tweet.repost && tweet.target && tweet.target!==profile && tweet.target!==viewer);
+                    let hideOutgoing=Boolean(outgoing);
+                    if (outgoing && !isEnabled(userSettings.hideFollowedMentionsInAll)) hideOutgoing=followingByUsername.get(outgoing.target)===false;
+                    if (hideOutgoing) {for (const child of row.children) desired.add(child);continue;}
+                    const incoming=tweets.filter(tweet=>!tweet.repost && tweet.author && tweet.author!==profile && tweet.reply);
+                    if (tweets.length && incoming.length===tweets.length) for (const child of row.children) desired.add(child);
+                    else {
+                        for (const tweet of incoming) desired.add(tweet.cell);
+                        if (incoming.length && isEnabled(userSettings.showHiddenReplyMarker)) {
+                            const visible=tweets.find(tweet=>!incoming.includes(tweet));
+                            if (visible) marked.set(visible.cell,visible.id);
+                        }
+                    }
+                }
+            }
+        }
+        for (const cell of modernAllHidden) if (!desired.has(cell)) {cell.classList.remove('x-native-all-reply-hidden');modernAllHidden.delete(cell);}
+        for (const cell of desired) {if (!cell.classList.contains('x-native-all-reply-hidden')) cell.classList.add('x-native-all-reply-hidden');modernAllHidden.add(cell);}
+        for (const [cell,marker] of nativeAllMarkers) if (!marked.has(cell) || !cell.isConnected) {marker.remove();nativeAllMarkers.delete(cell);}
+        for (const [cell,id] of marked) {
+            const avatar=[...cell.querySelectorAll('img[alt^="@"]')].find(node=>!node.closest('[data-slot="embedded-tweet-frame"]'));if (!avatar) continue;
+            let marker=nativeAllMarkers.get(cell);
+            if (!marker) {marker=document.createElement('div');marker.className='x-hidden-reply-marker x-native-hidden-reply-marker';marker.innerHTML='<svg viewBox="0 -960 960 960" aria-hidden="true" style="width:18px;height:18px;display:block;fill:currentColor;flex:0 0 18px"><path d="M480-360 280-560h400L480-360Z"/></svg>';cell.appendChild(marker);nativeAllMarkers.set(cell,marker);}
+            const rect=cell.getBoundingClientRect(),image=avatar.getBoundingClientRect(),accent=typeof getAccentColor==='function' ? getAccentColor() : '#00ba7c';
+            const css='position:absolute;left:'+(image.left-rect.left+image.width/2-8)+'px;top:'+(image.bottom-rect.top+1)+'px;z-index:3;width:16px;height:16px;display:flex;align-items:center;justify-content:center;pointer-events:none;background:var(--x-bg-primary,#000);color:'+accent;
+            if (marker.dataset.geometry!==css) {marker.style.cssText=css;marker.dataset.geometry=css;}marker.dataset.tweetId=id;
+        }
+        for (const root of document.querySelectorAll('[data-cpft-timeline^="urt:profile-all:"]')) for (const list of root.querySelectorAll('ul')) updateNativeRowSizes(list,'.x-native-all-reply-hidden');
+    }
+    function refreshLiveLegacyGrid() {
+        const enabled=isNewXUi() && isEnabled(userSettings.revertMediaCarousel);
+        let style=document.getElementById('x-live-legacy-grid-style');
+        if (!style) {
+            style=document.createElement('style');style.id='x-live-legacy-grid-style';
+            style.textContent='[data-x-picture-frame]{padding-bottom:0!important;height:auto!important;border-radius:16px!important;overflow:hidden!important}' +
+                '[data-x-picture-layer]{position:static!important}' +
+                '[data-x-picture-carousel],[data-x-picture-wrap]{height:auto!important;margin:0!important;--x-carousel-bleed-start:0px;--x-carousel-bleed-end:0px}' +
+                '[data-x-picture-carousel] > :not([data-x-picture-wrap]){display:none!important}' +
+                '[data-x-picture-grid]{display:grid!important;grid-template-columns:repeat(6,minmax(0,1fr))!important;grid-template-rows:repeat(2,minmax(0,1fr))!important;aspect-ratio:16/9!important;width:100%!important;height:auto!important;gap:2px!important;padding:0!important;overflow:hidden!important;scroll-snap-type:none!important}' +
+                '[data-x-picture-grid="2"]{grid-template-rows:minmax(0,1fr)!important}' +
+                '[data-x-picture-grid] > *{position:relative;grid-column:span 3!important;min-width:0!important;width:auto!important;min-height:0!important;height:100%!important;aspect-ratio:auto!important;border:0!important;border-radius:0!important}' +
+                '[data-x-picture-grid="3"] > :first-child{grid-row:span 2!important}' +
+                '[data-x-picture-grid="5"] > :nth-child(n+3),[data-x-picture-grid="many"] > *{grid-column:span 2!important}' +
+                '[data-x-picture-grid="many"] > :nth-child(n+7){display:none!important}' +
+                '[data-x-picture-grid] a,[data-x-picture-grid] [style*="aspect-ratio"]{display:block;width:100%!important;height:100%!important;aspect-ratio:auto!important}' +
+                '[data-x-picture-grid] img{width:100%!important;height:100%!important;object-fit:cover!important}' +
+                '.x-picture-more{position:absolute!important;inset:0!important;display:flex!important;align-items:center;justify-content:center;background:#0008;color:#fff;font-size:24px;font-weight:700;pointer-events:none;z-index:2}';
+            (document.head || document.documentElement).appendChild(style);
+        }
+        const wanted=new Set();
+        if (enabled) for (const carousel of document.querySelectorAll('main article [class~="group/slides"], main article [class~="group/carousel"]')) {
+            const grid=carousel.querySelector('.overflow-x-auto, [data-scroll-fade]'),count=grid?.children.length || 0;
+            if (count<2 || count>100 || grid.querySelector('video')) continue;
+            if ([...grid.children].some(node=>!node.matches('a[href*="/photo/"]') && !node.querySelector('a[href*="/photo/"]'))) continue;
+            const wrap=grid.parentElement,layer=carousel.parentElement,frame=layer?.parentElement;
+            if (wrap?.parentElement!==carousel || !frame?.style.paddingBottom) continue;
+            wanted.add(grid);
+            grid.style.removeProperty('--x-picture-rows');grid.style.removeProperty('--x-picture-ratio');
+            for (const [element,name,value] of [[grid,'grid',count>=6 ? 'many' : String(count)],[wrap,'wrap',''],[carousel,'carousel',''],[layer,'layer',''],[frame,'frame','']]) if (element.getAttribute('data-x-picture-'+name)!==value) element.setAttribute('data-x-picture-'+name,value);
+            const cell=grid.children[5];let more=grid.querySelector('.x-picture-more');
+            if (count>6) {
+                if (!more || more.parentElement!==cell) {more?.remove();more=document.createElement('span');more.className='x-picture-more';more.setAttribute('aria-hidden','true');cell.appendChild(more);}
+                if (more.textContent!=='+'+(count-6)) more.textContent='+'+(count-6);
+            } else more?.remove();
+        }
+        for (const grid of document.querySelectorAll('[data-x-picture-grid]')) if (!wanted.has(grid)) {
+            const carousel=grid.closest('[data-x-picture-carousel]'),layer=carousel?.parentElement,frame=layer?.parentElement,wrap=grid.parentElement;
+            for (const element of [grid,wrap,carousel,layer,frame]) if (element) {element.style.removeProperty('--x-picture-rows');element.style.removeProperty('--x-picture-ratio');for (const name of [...element.attributes].map(attr=>attr.name)) if (name.startsWith('data-x-picture-')) element.removeAttribute(name);}
+            grid.querySelectorAll('.x-picture-more').forEach(node=>node.remove());
+        }
+    }
+    let liveAllPending=false;
+    function runLiveAllTweaks() {
+        liveAllPending=false;
+        if (!isNewXUi()) return;
+        applyModernXStructure();ensureNativeRowStyle();
+        refreshModernTimelineData();refreshNativeAllReplies();refreshNativeHomeReplies();refreshLiveLegacyGrid();refreshUnifiedMedia();
+        ensureShortcutButtons();ensureSettingsButton();positionModernXControls();
+        for (const root of document.querySelectorAll('[data-cpft-timeline^="urt:profile-all:"]')) if (!root.hasAttribute('data-x-all-filter-ready')) requestAnimationFrame(()=>root.setAttribute('data-x-all-filter-ready',''));
+    }
+    function initializeLiveAllTweaks() {
+        if (/^\/[^/]+\/media\/?$/.test(location.pathname)) beginUnifiedMediaOpening(location.pathname,location.search);
+        const style=document.createElement('style');style.id='x-native-all-bootstrap';
+        style.textContent='html.x-native-all-bootstrap [data-cpft-timeline^="urt:profile-all:"]:not([data-x-all-filter-ready]){visibility:hidden}';
+        (document.head || document.documentElement).appendChild(style);
+        if (isEnabled(userSettings.hideOtherMentionsInAll)) document.documentElement.classList.add('x-native-all-bootstrap');
+        const observer=new MutationObserver(records=>{
+            const relevant=records.some(record=>(record.type==='childList' && [...record.addedNodes].some(node=>node.nodeType===1 && node.matches('[role="menu"]'))) || (record.target?.closest?.('main') && !record.target.closest?.('.x-unified-media-panel') &&
+                (record.type==='attributes' ? record.target.matches('[data-navigation-stop], article, [data-cpft-timeline]') : [...record.addedNodes,...record.removedNodes].some(node=>node.nodeType===1 && !node.matches('style, .x-tweet-direct-buttons, .x-quote-count-after-retweet, .x-reaction-tab-count, .x-compact-message-symbol, .x-unified-media-panel')))));
+            if (relevant && !liveAllPending) {liveAllPending=true;queueMicrotask(runLiveAllTweaks);}
+        });
+        observer.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['class']});
+        queueMicrotask(runLiveAllTweaks);
+    }
+
+    function discoverModernTimelines() {
+        for (const root of document.querySelectorAll('main div[style*="overflow-anchor:"]')) {
+            if (!root.querySelector(':scope > ul') || root.hasAttribute('data-cpft-timeline')) continue;
+            const id=modernXProps(root,props=>typeof props.timelineId==='string' && props.timelineId.startsWith('urt:') ? props.timelineId : null,55);
+            if (id) root.setAttribute('data-cpft-timeline',id);
+        }
+    }
+    function modernXRouterNavigate(pathname, search='',statePatch=null,replace=false) {
+        const router=resolveModernXRouter();
+        if(!router)return false;
+        try {const options={to:pathname,search:Object.fromEntries(new URLSearchParams(search)),replace};if(statePatch)options.state=previous=>({...previous,...statePatch});const result=router.navigate(options);result?.catch?.(()=>{});return true;}catch(_){return false;}
+    }
+
+    const nativeRowLayouts = new WeakMap();
+    function stableNativeRowMeasurements(virtualizer) {
+        if (!virtualizer) return null;
+        if (virtualizer.__xCustomRowMeasurements) return virtualizer.__xCustomRowMeasurements;
+        const original=virtualizer.resizeItem,meta={hiddenKeys:new Set()};
+        try {
+            virtualizer.resizeItem=(index,size)=> {
+                if (!Number.isInteger(index) || index<0 || index>=virtualizer.options.count) return original.call(virtualizer,index,size);
+                const key=virtualizer.options.getItemKey(index),hidden=meta.hiddenKeys.has(key),target=hidden ? 0 : size;
+                if (hidden && virtualizer.itemSizeCache.get(key)===target) return;
+                return original.call(virtualizer,index,target);
+            };
+            virtualizer.__xCustomRowMeasurements=meta;return meta;
+        } catch (_) {return null;}
+    }
+    function updateNativeRowSizes(list, selector) {
+        if (!list?.isConnected) return false;
+        const previous=nativeRowLayouts.get(list) || new Set();
+        const hidden=new Set(),changes=[];
+        const virtualizer=modernXProps(list,props=>{
+            const value=props.virtualizer;
+            return typeof value?.resizeItem==='function' && typeof value.options?.getItemKey==='function' && value.itemSizeCache?.get ? value : null;
+        },55);
+        const measurements=stableNativeRowMeasurements(virtualizer);
+        const legacy=list.__xModernCompactRows;
+        if (legacy || list.querySelector('[data-x-modern-zero-row]')) {
+            for (const row of list.children) {if (row.style?.translate) row.style.removeProperty('translate');row.removeAttribute?.('data-x-modern-zero-row');}
+            if (legacy?.baseHeight) list.style.height=legacy.baseHeight;
+            else if (typeof virtualizer?.getTotalSize==='function') list.style.height=virtualizer.getTotalSize()+'px';
+            try {delete list.__xModernCompactRows;} catch (_) {}
+            document.getElementById('x-modern-zero-row-style')?.remove();
+        }
+        for (const row of list.children) {
+            if (!row.matches('li[data-index]')) continue;
+            const content=[...row.children].filter(child=>child.tagName!=='TEMPLATE');
+            const isHidden=content.length>0 && content.every(child=>child.matches(selector) || (!child.hasAttribute('data-href') && child.children.length===1 && child.firstElementChild.matches(selector)));
+            if (isHidden) {hidden.add(row);if (!row.hasAttribute('data-x-native-collapsed')) row.setAttribute('data-x-native-collapsed','');}
+            else if (row.hasAttribute('data-x-native-collapsed')) row.removeAttribute('data-x-native-collapsed');
+            if (!virtualizer) continue;
+            const index=Number(row.dataset.index);
+            if (!Number.isInteger(index) || index<0 || index>=virtualizer.options.count) continue;
+            const key=virtualizer.options.getItemKey(index),wasHidden=measurements?.hiddenKeys.has(key);
+            if (measurements) {if (isHidden) measurements.hiddenKeys.add(key);else measurements.hiddenKeys.delete(key);}
+            if (!isHidden && !previous.has(row) && !wasHidden) continue;
+            const size=isHidden ? 0 : row.offsetHeight;
+            if ((isHidden || size>0) && virtualizer.itemSizeCache.get(key)!==size) changes.push({row,index,key,size});
+        }
+        nativeRowLayouts.set(list,hidden);
+        if (!virtualizer || virtualizer.options.horizontal) return false;
+        for (const item of changes) {
+            if (item.row.parentElement===list && Number(item.row.dataset.index)===item.index && virtualizer.options.getItemKey(item.index)===item.key) virtualizer.resizeItem(item.index,item.size);
+        }
+        return true;
+    }
+    function ensureNativeRowStyle() {
+        if (document.getElementById('x-native-collapsed-row-style')) return;
+        const style=document.createElement('style');style.id='x-native-collapsed-row-style';
+        style.textContent='li[data-x-native-collapsed]{height:0!important;min-height:0!important;margin:0!important;padding:0!important;border:0!important;overflow:hidden!important}';
+        (document.head || document.documentElement).appendChild(style);
+    }
+    const compactProfileRows=new Map();
+    function restoreCompactProfileActions() {
+        for (const [row,old] of compactProfileRows) {
+            for (const [name,value] of Object.entries(old)) if (value) row.style.setProperty(name,value);else row.style.removeProperty(name);
+            row.removeAttribute('data-x-compact-profile-actions');
+            for (const message of row.querySelectorAll('[data-x-compact-message]')) message.removeAttribute('data-x-compact-message');
+            row.querySelectorAll('.x-compact-message-symbol').forEach(node=>node.remove());
+        }
+        compactProfileRows.clear();
+    }
+    function compactModernProfileActions() {
+        if (!isEnabled(userSettings.moveProfileActions)) {restoreCompactProfileActions();return;}
+        for (const row of compactProfileRows.keys()) if (!row.isConnected) compactProfileRows.delete(row);
+        const header=modernXProfileHeader();if (!header) return;
+        const avatar=header.querySelector('a[href$="/photo"]');
+        const top=avatar?.parentElement;
+        const more=top && [...top.querySelectorAll('button[aria-haspopup="menu"]')].find(node=>node.querySelector('use[href="#icon-more-dots-hor"], [data-icon="icon-more-dots-hor"]') || /もっと|more|더 보기/i.test(node.getAttribute('aria-label') || ''));
+        if (!more || more.getBoundingClientRect().width===0) return;
+        const scope=header.parentElement || header;
+        const message=[...scope.querySelectorAll('button[aria-label]')].find(node=>!node.closest('article, [role="dialog"]') && !top.contains(node) && /^(?:メッセージ|메시지|Message)$/i.test(node.getAttribute('aria-label')));
+        if (!message) return;
+        let row=message.parentElement;
+        while (row && row!==scope && ![...row.querySelectorAll('button')].some(node=>node!==message && /フォロー|팔로|Follow/i.test((node.getAttribute('aria-label') || '')+' '+node.textContent))) row=row.parentElement;
+        if (!row || row===scope || row.contains(more)) return;
+        if (!compactProfileRows.has(row)) compactProfileRows.set(row,Object.fromEntries(['position','display','flex-wrap','gap','padding','margin','width','height','z-index','left','top'].map(name=>[name,row.style.getPropertyValue(name)])));
+        row.setAttribute('data-x-compact-profile-actions','');message.setAttribute('data-x-compact-message','');
+        if (!message.querySelector('.x-compact-message-symbol')) {
+            const icon=document.createElementNS('http://www.w3.org/2000/svg','svg');icon.setAttribute('viewBox','0 0 24 24');icon.setAttribute('class','x-compact-message-symbol');icon.setAttribute('aria-hidden','true');
+            const path=document.createElementNS('http://www.w3.org/2000/svg','path');path.setAttribute('d','M12 3a9 9 0 0 0-9 9c0 1.8.5 3.5 1.5 5L3 21l4.4-1.2A9 9 0 1 0 12 3Zm0 2a7 7 0 1 1-3.8 12.9l-.4-.2-1.7.5.6-1.5-.3-.4A7 7 0 0 1 12 5Z');icon.appendChild(path);message.appendChild(icon);
+        }
+        const target=more.getBoundingClientRect(),height=Math.min(34,target.height || 34);
+        const css={position:'absolute',display:'flex',flexWrap:'nowrap',gap:'5px',padding:'0px',margin:'0px',width:'118px',height:height+'px',zIndex:'25'};
+        for (const [key,value] of Object.entries(css)) if (row.style[key]!==value) row.style[key]=value;
+        const parent=(row.offsetParent || header).getBoundingClientRect();
+        const left=target.left-parent.left-125.5,topOffset=target.top-parent.top+(target.height-height)/2;
+        for (const [key,value] of Object.entries({left:left+'px',top:topOffset+'px'})) if (row.style[key]!==value) row.style[key]=value;
+        if (!document.getElementById('x-compact-profile-actions-style')) {
+            const style=document.createElement('style');style.id='x-compact-profile-actions-style';
+            style.textContent='[data-x-compact-profile-actions] > div:first-child{flex:0 0 32px!important;width:32px!important}' +
+                '[data-x-compact-profile-actions] > div:not(:first-child){flex:0 0 81px!important;width:81px!important}' +
+                '[data-x-compact-profile-actions] button{height:32px!important;min-height:0!important;min-width:0!important;width:100%!important;padding:0 5px!important;font-size:11px!important}' +
+                '[data-x-compact-profile-actions] .inline-grid{width:81px!important;min-width:0!important;max-width:81px!important;grid-template-columns:minmax(0,1fr)!important}' +
+                '[data-x-compact-profile-actions] .inline-grid > [aria-hidden="true"]{min-width:0!important;padding-left:4px!important;padding-right:4px!important;font-size:11px!important}' +
+                '[data-x-compact-message] > :not(.x-compact-message-symbol){display:none!important}' +
+                '.x-compact-message-symbol{display:block;width:18px;height:18px;fill:currentColor}';
+            (document.head || document.documentElement).appendChild(style);
+        }
+    }
+
+    let modernRelayRuntime = null;
+    let modernRelayCache = {main:null, at:0, source:null};
+    function modernXViewerHandle() {
+        const link=document.querySelector('nav a[data-testid="AppTabBar_Profile_Link"], nav a[aria-label="プロフィール"], nav a[aria-label="프로필"], nav a[aria-label="Profile"]');
+        if (!link?.getAttribute('href')) return '';
+        try {return new URL(link?.getAttribute('href') || '',location.href).pathname.match(/^\/([a-z0-9_]{1,15})\/?$/i)?.[1] || '';} catch (_) {return '';}
+    }
+    function modernXFiber(element) {
+        if (!element) return null;
+        const key=Object.getOwnPropertyNames(element).find(name=>name.startsWith('__reactFiber'));
+        return key ? element[key] : null;
+    }
+    function modernXProps(element, visit, limit = 30) {
+        for (let fiber=modernXFiber(element),i=0;fiber && i<limit;fiber=fiber.return,i++) {
+            try { const value=visit(fiber.memoizedProps || {},fiber); if (value !== undefined && value !== null) return value; } catch (_) {}
+        }
+        return null;
+    }
+    function modernXSource() {
+        const main=document.querySelector('main');
+        if (!main) return null;
+        if (modernRelayCache.main===main && Date.now()-modernRelayCache.at<1500) return modernRelayCache.source;
+        let source=null;
+        function candidate(value) {
+            const environment=value?.environment || value?.relayEnvironment || value;
+            if (typeof environment?.getStore!=='function') return null;
+            try {const store=environment.getStore();const result=store?.getSource?.();if (typeof result?.get==='function') {modernRelayRuntime={store,source:result,environment,router:modernRelayRuntime?.router};return result;}return null;} catch (_) {return null;}
+        }
+        for (const element of [main,...[...main.querySelectorAll('article, [role="tablist"], [data-navigation-stop]')].slice(0,4)]) {
+            source=modernXProps(element,(props,fiber)=>{
+                const router=[props.router,props.value].find(value=>typeof value?.navigate==='function' && value.options?.context?.relayEnvironment);
+                let result=candidate(router?.options?.context?.relayEnvironment) || candidate(props.value) || candidate(props.environment);
+                if (router && modernRelayRuntime) modernRelayRuntime.router=router;
+                for (let context=fiber.dependencies?.firstContext,j=0;!result && context && j<12;context=context.next,j++) result=candidate(context.memoizedValue);
+                return result;
+            },70);
+            if (source) break;
+        }
+        main.setAttribute('data-x-relay-source',source ? 'available' : 'unavailable');
+        modernRelayCache={main,at:Date.now(),source};return source;
+    }
+    function modernXRecord(pointer) {
+        if (!pointer) return null;
+        const id=typeof pointer==='string' ? pointer : pointer.__ref || pointer.__id;
+        return id ? modernXSource()?.get(id) || null : pointer;
+    }
+    function modernXRecordField(record, names) {
+        if (!record) return undefined;
+        for (const name of names) {
+            const key=Object.keys(record).find(key=>key===name || key.startsWith(name+'('));
+            if (key && record[key]!==undefined && record[key]!==null) return record[key];
+        }
+        return undefined;
+    }
+    function modernXTweetRecord(statusId) {
+        const source=modernXSource();
+        if (!source) return null;
+        return source.get(btoa('Tweet:'+statusId)) || source.get('Tweet:'+statusId) || source.get(String(statusId)) || null;
+    }
+    function modernXStats(statusId) {
+        const record=modernXTweetRecord(statusId);
+        if (!record) return null;
+        const queue=[record],seen=new Set(),result={};
+        for (let i=0;i<queue.length && i<14;i++) {
+            const item=queue[i];if (!item || seen.has(item)) continue;seen.add(item);
+            for (const [key,names] of Object.entries({quotes:['quote_count','quoteCount','quotes'],reposts:['retweet_count','retweetCount','repost_count','repostCount'],likes:['favorite_count','favoriteCount','like_count','likeCount']})) {
+                const value=modernXRecordField(item,names);
+                if (typeof value==='number' && Number.isFinite(value)) result[key]=value;
+            }
+            for (const name of ['legacy','counts','engagement','engagements','public_metrics','metrics','stats']) {
+                const child=modernXRecord(modernXRecordField(item,[name]));if (child) queue.push(child);
+            }
+        }
+        return Object.keys(result).length ? result : null;
+    }
+    function compactModernRows(list, hiddenSelector, active = true) {
+        if (!list) return;
+        const key = '__xModernCompactRows';
+        let state = list[key];
+        const rows = [...list.children].filter(row => row.matches('li[data-index]'));
+        if (!rows.length) return;
+        if (!document.getElementById('x-modern-zero-row-style')) {
+            const style=document.createElement('style');style.id='x-modern-zero-row-style';
+            style.textContent='[data-x-modern-zero-row]{height:1px!important;min-height:1px!important;max-height:1px!important;overflow:hidden!important}';
+            (document.head || document.documentElement).appendChild(style);
+        }
+        if (!state) state = list[key] = {hidden: new Map(), original: new Map(), baseHeight: list.style.height, appliedHeight: '', scope: location.pathname};
+        if (state.scope !== location.pathname) {state.hidden.clear();state.scope=location.pathname;}
+        const nativeChanged=Boolean(state.appliedHeight && list.style.height!==state.appliedHeight);
+        if (list.style.height !== state.appliedHeight) state.baseHeight = list.style.height;
+        const info = rows.map(row => ({row, index: Number(row.dataset.index), offset: Number(row.style.transform.match(/translateY\(([-\d.]+)px\)/)?.[1] || 0)})).sort((a,b) => a.index-b.index);
+        for (let i=0;i<info.length;i++) {
+            const item=info[i], next=info[i+1];
+            const cells=[...item.row.querySelectorAll('[data-testid="cellInnerDiv"], [data-testid="UserCell"]')].filter(cell=>!cell.parentElement?.closest('[data-testid="cellInnerDiv"], [data-testid="UserCell"]'));
+            const hidden=active && (item.row.matches(hiddenSelector) || (cells.length ? cells.every(cell=>cell.matches(hiddenSelector)) : Boolean(item.row.querySelector(hiddenSelector))));
+            if (!hidden) {item.row.removeAttribute('data-x-modern-zero-row');state.hidden.delete(item.index);continue;}
+            const previous=state.hidden.get(item.index);
+            let height=next && next.index===item.index+1 ? Math.max(0,next.offset-item.offset) : item.row.getBoundingClientRect().height;
+            if (!(next && next.index===item.index+1) && !nativeChanged && previous?.nativeHeight>1) height=previous.nativeHeight;
+            if (!(height>0) && !(next && next.index===item.index+1)) height=item.row.__xModernMeasuredHeight || 0;
+            state.hidden.set(item.index,{height:Math.max(0,height-1),nativeHeight:height,offset:item.offset});
+            item.row.setAttribute('data-x-modern-zero-row','');
+        }
+        if (!active) state.hidden.clear();
+        for (const item of info) {
+            const row=item.row;
+            if (!state.original.has(row)) state.original.set(row,{value:row.style.getPropertyValue('translate'),priority:row.style.getPropertyPriority('translate')});
+            const delta=[...state.hidden].reduce((sum,[index,value]) => sum+(index<item.index ? value.height : 0),0);
+            if (delta>0) {
+                const value='0px '+(-delta)+'px';
+                if (row.style.getPropertyValue('translate')!==value) row.style.setProperty('translate',value,'important');
+            } else {
+                const old=state.original.get(row);
+                if (old.value) row.style.setProperty('translate',old.value,old.priority);
+                else if (row.style.getPropertyValue('translate')) row.style.removeProperty('translate');
+            }
+        }
+        const total=[...state.hidden.values()].reduce((sum,item)=>sum+item.height,0);
+        const base=Number.parseFloat(state.baseHeight);
+        const height=Number.isFinite(base) && total>0 ? Math.max(0,base-total)+'px' : state.baseHeight;
+        if (list.style.height!==height) list.style.height=height;
+        state.appliedHeight=height;
+        for (const row of state.original.keys()) if (!row.isConnected) state.original.delete(row);
+    }
+    function modernXNumericId(value) {
+        const raw=String(value || '');
+        if (/^\d{15,}$/.test(raw)) return raw;
+        try {return atob(raw).match(/(?:^|:)\s*(\d{15,})$/)?.[1] || '';} catch (_) {return '';}
+    }
+    function refreshModernTimelineData() {
+        if (!isNewXUi()) return;
+        for (const article of document.querySelectorAll('main article[data-testid="tweet"]')) {
+            if (article.querySelector('article') || article.closest('[data-slot="embedded-tweet-frame"]')) continue;
+            const cell=article.closest('[data-href*="/status/"]');
+            const statusId=cell?.getAttribute('data-href')?.match(/\/status\/(\d+)/)?.[1];
+            if (!statusId) continue;
+            const record=modernXTweetRecord(statusId);
+            const legacy=modernXRecord(modernXRecordField(record,['legacy'])) || record;
+            const replyName=modernXRecordField(legacy,['in_reply_to_screen_name','inReplyToScreenName']);
+            const parentId=modernXRecordField(legacy,['in_reply_to_status_id_str','inReplyToStatusId']);
+            if (replyName) replyTargets.set(statusId,String(replyName).toLowerCase());
+            if (parentId) replyParentIds.set(statusId,String(parentId));
+            const repost=modernXProps(article,props=>props.repostId && props.repostedPostId ? {id:modernXNumericId(props.repostId),original:modernXNumericId(props.repostedPostId)} : null,40);
+            if (repost?.id && repost.original) {
+                try {
+                    const date=new Date(Number((BigInt(repost.id)>>22n)+1288834974657n));
+                    if (date.getTime()>1288834974657 && date.getTime()<Date.now()+86400000) repostTimes.set(repost.original,date);
+                } catch (_) {}
+            }
+        }
+
+    }
+
+    function refreshModernMediaLayout() {
+        const active=isNewXUi() && isEnabled(userSettings.revertMediaCarousel);
+        let style=document.getElementById('x-modern-legacy-media-style');
+        if (!style) {
+            style=document.createElement('style');style.id='x-modern-legacy-media-style';
+            style.textContent='[data-x-legacy-slides] > :not(:first-child){display:none!important}' +
+                '[data-x-legacy-media-grid]{display:grid!important;grid-template-columns:repeat(2,minmax(0,1fr))!important;grid-template-rows:repeat(2,minmax(0,1fr))!important;gap:2px!important;overflow:hidden!important;padding:0!important;scroll-snap-type:none!important;height:100%!important;margin:0!important}' +
+                '[data-x-legacy-media-grid] > *{min-width:0!important;min-height:0!important;width:100%!important;height:100%!important;aspect-ratio:auto!important;scroll-snap-align:none!important}' +
+                '[data-x-legacy-media-grid="2"]{grid-template-rows:minmax(0,1fr)!important}' +
+                '[data-x-legacy-media-grid="3"] > :first-child{grid-row:span 2!important}' +
+                '[data-x-legacy-media-grid] img{width:100%!important;height:100%!important;object-fit:cover!important}';
+            (document.head || document.documentElement).appendChild(style);
+        }
+        for (const grid of document.querySelectorAll('[data-x-legacy-media-grid]')) if (!active) {grid.removeAttribute('data-x-legacy-media-grid');grid.closest('[data-x-legacy-slides]')?.removeAttribute('data-x-legacy-slides');}
+        if (!active) return;
+        for (const root of document.querySelectorAll('main article [class~="group/slides"]')) {
+            const grid=root.querySelector('[data-scroll-fade]');
+            const count=grid?.children.length || 0;
+            if (count<2 || count>4 || !grid.querySelector('a[href*="/photo/"]')) continue;
+            root.setAttribute('data-x-legacy-slides','');grid.setAttribute('data-x-legacy-media-grid',String(count));
+        }
+    }
+    function modernXBackgroundLocation() {
+        const router=typeof resolveModernXRouter==='function'?resolveModernXRouter():null;
+        const current=[router?.state?.location,router?.latestLocation].find(value=>value?.search?.['@modal']&&typeof value.pathname==='string');
+        if(current) {
+            const query=new URLSearchParams(Object.entries(current.search).filter(([key])=>!key.startsWith('@modal')).map(([key,value])=>[key,String(value)]));
+            return {pathname:current.pathname,search:query.size?'?'+query.toString():''};
+        }
+        return location;
+    }
+    function unifiedMediaLocation() {return modernXBackgroundLocation();}
+    function unifiedMediaIntent(username) {
+        const intent=window.history.state?.__xUnifiedMedia;
+        return intent?.username?.toLowerCase()===username.toLowerCase() ? intent.mode : null;
+    }
+    function planUnifiedMediaNavigation(pathname,search) {
+        const match=pathname.match(/^\/([a-z0-9_]{1,15})\/media\/?$/i);
+        if(!match)return {search,state:{__xUnifiedMedia:null}};
+        const query=new URLSearchParams(search),mode=query.get('view')==='mixed'&&!isEnabled(userSettings.openMediaFromPhoto)?'mixed':query.get('filter')||(isEnabled(userSettings.openMediaFromPhoto)?'photo':'mixed');query.delete('view');
+        if(mode==='photo'){unifiedMediaChoice=null;query.set('filter','photo');return {search:'?'+query.toString(),state:null};}
+        if(mode!=='mixed'&&!(mode==='video'&&isEnabled(userSettings.videoTabGrid)))return {search,state:{__xUnifiedMedia:null}};
+        query.set('filter','photo');
+        const username=match[1],viewer=modernXViewerHandle();
+        unifiedMediaChoice={key:viewer.toLowerCase()+':'+username.toLowerCase(),mode};
+        return {search:'?'+query.toString(),state:{__xUnifiedMedia:{username,mode}}};
+    }
+    function openUnifiedMediaViewer(pathname) {
+        const background=unifiedMediaLocation();modernXSource();
+        const router=typeof resolveModernXRouter==='function' ? resolveModernXRouter(true) : null;
+        if(!router?.navigate||typeof router.buildLocation!=='function')return false;
+        try {
+            const built=router.buildLocation({to:pathname,resetScroll:false});
+            if(!built?.maskedLocation||built.maskedLocation.pathname!==pathname||built.pathname!==background.pathname)return false;
+            const result=router.navigate({to:pathname,resetScroll:false});
+            result?.catch?.(()=>{});return true;
+        }catch(_){return false;}
+    }
+    document.addEventListener('click',event=>{
+        const tile=event.target?.closest?.('.x-unified-media-tiles > a[data-media-key]');
+        if(!tile||event.defaultPrevented||event.button!==0||event.ctrlKey||event.metaKey||event.altKey||event.shiftKey)return;
+        event.preventDefault();event.stopImmediatePropagation();
+        const pathname=new URL(tile.getAttribute('href'),location.href).pathname;
+        if(!openUnifiedMediaViewer(pathname))navigate(pathname);
+    },true);
+    const unifiedMediaCooldowns=(()=>{try{return GM_getValue('x-unified-media-cooldowns-v1',{})||{};}catch(_){return {};}})();
+    function unifiedMediaCooldownKey(state,kind) {return modernXViewerHandle().toLowerCase()+':'+state.username.toLowerCase()+':'+kind;}
+    function failUnifiedMediaRequest(state,kind,data,error,request) {
+        data.busy=false;data.failed=true;data.failedRequest=request;data.failures=(data.failures||0)+1;
+        const rate=error?.status===429||error?.response?.status===429||/429|rate.?limit|too many requests/i.test(String(error?.message||error));
+        const headers=error?.response?.headers||error?.headers,raw=headers?.get?.('retry-after');
+        const requested=raw&&(/^\d+(?:\.\d+)?$/.test(raw)?Date.now()+Number(raw)*1000:Date.parse(raw));
+        data.retryAt=Math.max(Date.now()+(rate?Math.min(900000,60000*2**Math.min(data.failures-1,4)):5000),Number.isFinite(requested)?requested:0);data.rateLimited=rate;
+        if(rate){unifiedMediaCooldowns[unifiedMediaCooldownKey(state,kind)]=data.retryAt;try{GM_setValue('x-unified-media-cooldowns-v1',unifiedMediaCooldowns);}catch(_){}}
+    }
+
+    const unifiedMediaStates=new Map();
+    let unifiedMediaTemplate=null;
+    let unifiedMediaOpeningTimer=null;
+    function endUnifiedMediaOpening() {
+        clearTimeout(unifiedMediaOpeningTimer);unifiedMediaOpeningTimer=null;
+        if (document.documentElement.classList.contains('x-unified-media-opening')) document.documentElement.classList.remove('x-unified-media-opening');
+    }
+    function beginUnifiedMediaOpening(pathname,search='') {
+        const desired=unifiedMediaChoice?.mode||unifiedMediaIntent(pathname.split('/')[1]||'')||new URLSearchParams(search).get('filter')||'photo';
+        if(isEnabled(userSettings.openMediaFromPhoto)&&(desired==='photo'||desired==='mixed')){endUnifiedMediaOpening();return;}
+        if (!/^\/[^/]+\/media\/?$/.test(pathname)) return;
+        if (new URLSearchParams(search).get('filter')==='live') {endUnifiedMediaOpening();return;}
+        rememberUnifiedMediaTemplate();
+        if (!document.getElementById('x-unified-opening-style')) {
+            const style=document.createElement('style');style.id='x-unified-opening-style';style.textContent='html.x-unified-media-opening main [data-cpft-timeline]{visibility:hidden!important}html.x-unified-media-opening main [role="tablist"] [role="tab"]:last-child .pe-2{position:relative;visibility:hidden!important}html.x-unified-media-opening main [role="tablist"] [role="tab"]:last-child .pe-2:after{content:var(--x-unified-opening-label);position:absolute;inset:0;display:flex;align-items:center;white-space:nowrap;visibility:visible;font:inherit}';(document.head || document.documentElement).appendChild(style);
+        }
+        const openingKey=modernXViewerHandle().toLowerCase()+':'+pathname.split('/')[1].toLowerCase();
+        const filter=unifiedMediaChoice?.key===openingKey?unifiedMediaChoice.mode:new URLSearchParams(search).get('filter'),label=filter==='photo' ? userSettings.language==='J' ? '画像' : '사진' : filter==='video' ? userSettings.language==='J' ? '動画' : '동영상' : userSettings.language==='J' ? 'メディア' : userSettings.language==='K' ? '미디어' : 'Media';
+        document.documentElement.style.setProperty('--x-unified-opening-label',JSON.stringify(label));document.documentElement.classList.add('x-unified-media-opening');
+        clearTimeout(unifiedMediaOpeningTimer);unifiedMediaOpeningTimer=setTimeout(endUnifiedMediaOpening,15000);
+        const viewer=modernXViewerHandle(),username=pathname.split('/')[1];
+        if (viewer && modernXSource() && unifiedMediaTemplate?.viewer===viewer.toLowerCase()) {
+            const key=viewer.toLowerCase()+':'+username.toLowerCase();let state=unifiedMediaStates.get(key);
+            if (!state) {state={username,mode:filter || 'mixed',route:'',owners:new Map(),allowed:new Set()};unifiedMediaStates.set(key,state);}
+            state.mode=filter||'mixed';primeUnifiedMediaSources(state,unifiedMediaTemplate.owner);if((state.mode==='mixed'||state.mode==='video'&&isEnabled(userSettings.videoTabGrid))&&!state.owners.get('video')?.failed)unifiedMediaRequest(state,'video');
+        }
+    }
+    let unifiedMediaChoice=null;
+    let unifiedMediaMigration=null;
+    function rememberUnifiedMediaTemplate() {
+        if (!isNewXUi()) return;
+        const viewer=modernXViewerHandle(),root=document.querySelector('main [data-cpft-timeline]');if (!viewer || !root) return;
+        const items=modernXProps(root,props=>Array.isArray(props.items) ? props.items : null,25) || [];
+        const owner=items.find(item=>item.__fragmentOwner?.node?.params)?.__fragmentOwner;
+        if (owner && /^User/.test(owner.node.params.name) && owner.variables?.screenName) unifiedMediaTemplate={viewer:viewer.toLowerCase(),owner};
+    }
+    function requestUnifiedMediaSources(state) {
+        if (!state.owners.has('media') || !state.owners.has('video')) return;
+        for(const [kind,data] of state.owners) {if(state.mode==='live'||state.mode==='photo'&&kind==='video'||state.mode==='video'&&kind==='media'||data.failed)continue;unifiedMediaRequest(state,kind);}
+    }
+    function unifiedMediaProfile() {return unifiedMediaLocation().pathname.match(/^\/([a-z0-9_]{1,15})(?:\/(?:all|media|with_replies|reposts))?\/?$/i)?.[1] || '';}
+    function unifiedMediaPointer(source, value) {return typeof value==='string' ? source.get(value) || value : value?.__ref ? source.get(value.__ref) : value?.__id ? source.get(value.__id) || value : value;}
+    function unifiedMediaAt(source, value, ...path) {for (const name of path) {value=unifiedMediaPointer(source,value);value=value?.[name];}return unifiedMediaPointer(source,value);}
+    function unifiedMediaAuthor(source, tweet) {
+        let user=unifiedMediaAt(source,tweet,'core','user_results','result');user=unifiedMediaAt(source,user,'user') || user;
+        return String(unifiedMediaAt(source,user,'core','screen_name') || unifiedMediaAt(source,user,'legacy','screen_name') || user?.screen_name || '').toLowerCase();
+    }
+    function unifiedMediaRepost(source,tweet) {
+        for(const record of [tweet,unifiedMediaAt(source,tweet,'legacy')]) {
+            if(!record)continue;
+            for(const [key,value] of Object.entries(record)) if(/^(?:retweeted|reposted)_status(?:_results?)?$/.test(key)&&value) return true;
+        }
+        return false;
+    }
+    function unifiedMediaNativeRoot(root,username) {
+        const match=root?.getAttribute('data-cpft-timeline')?.match(/^urt:(?:media|photos|videos):([^:]+)/i);
+        return Boolean(match&&match[1].toLowerCase()===username.toLowerCase());
+    }
+    function unifiedMediaEntries(items, source, allowed) {
+        for (const item of items) {
+            const id=String(item.entry_id || '').match(/^tweet-(\d+)/)?.[1];if (id) allowed.add(id);
+            const queue=[item],seen=new Set();
+            for (let i=0;i<queue.length && i<35;i++) {
+                const value=unifiedMediaPointer(source,queue[i]);
+                const record=value?.__id && source.get(value.__id) || value;
+                if (!record || typeof record!=='object' || seen.has(record)) continue;seen.add(record);
+                if (record.__typename==='Tweet' && record.rest_id) {allowed.add(String(record.rest_id));continue;}
+                for (const [key,child] of Object.entries(record)) {
+                    if (/quoted|__fragment|__owner|core|user|media/i.test(key)) continue;
+                    if (child?.__ref) queue.push(child);else if (child?.__refs) queue.push(...child.__refs.slice(0,20));
+                }
+            }
+        }
+    }
+    function unifiedMediaRecords(state, source) {
+        const result=[];
+        for (const id of state.allowed) {
+            const tweet=state.raw?.get(id) || modernXTweetRecord(id);if (!tweet || unifiedMediaAuthor(source,tweet)!==state.username.toLowerCase() || unifiedMediaRepost(source,tweet)) continue;
+            const queue=[],seen=new Set(),media=[];
+            for (const [key,value] of Object.entries(tweet)) if (/media|entities/i.test(key)) queue.push(value);
+            const legacy=unifiedMediaAt(source,tweet,'legacy');if (legacy) for (const [key,value] of Object.entries(legacy)) if (/media|entities/i.test(key)) queue.push(value);
+            for (let i=0;i<queue.length && i<90;i++) {
+                let record=unifiedMediaPointer(source,queue[i]);
+                if (Array.isArray(record)) {queue.push(...record);continue;}
+                if (record?.__refs) {queue.push(...record.__refs.map(__ref=>({__ref})));continue;}
+                if (!record || typeof record!=='object' || seen.has(record)) continue;seen.add(record);
+                const url=record.media_url_https || record.media_url || record.mediaUrl || record.preview_image_url || record.thumbnail_url;
+                if (typeof url==='string' && /^https:\/\/pbs\.twimg\.com\/(?:media|[^/]*video_thumb)\//.test(url) && !media.some(item=>item.url===url)) {
+                    const video=/video|gif/i.test(String(record.type || record.__typename || '')) || Boolean(record.video_info) || /video_thumb\//.test(url);
+                    media.push({id,username:state.username,url,video,index:media.length+1});
+                }
+                for (const [key,value] of Object.entries(record)) {
+                    if (/user_mentions|hashtags|symbols|__fragment|__owner/i.test(key)) continue;
+                    if (value?.__ref || value?.__refs || (Array.isArray(value) && /media/i.test(key))) queue.push(value);
+                }
+            }
+            result.push(...media);
+        }
+        const keys=new Set(result.map(item=>item.id+':'+item.index));
+        for (const [key,item] of state.dom || []) {
+            if(keys.has(key)||item.username.toLowerCase()!==state.username.toLowerCase())continue;
+            const tweet=state.raw?.get(item.id)||modernXTweetRecord(item.id);
+            if(tweet&&(unifiedMediaRepost(source,tweet)||unifiedMediaAuthor(source,tweet)!==state.username.toLowerCase()))continue;
+            result.push(item);
+        }
+        result.sort((a,b)=>a.id===b.id ? a.index-b.index : BigInt(a.id)>BigInt(b.id) ? -1 : 1);return result;
+    }
+    function unifiedMediaCapture(root,state) {
+        if(!unifiedMediaNativeRoot(root,state.username))return;
+        state.dom ||= new Map();
+        for (const link of root.querySelectorAll('a[href*="/photo/"], a[href*="/video/"]')) {
+            if (link.closest('[data-slot="embedded-tweet-frame"]')) continue;
+            let match;try {match=new URL(link.getAttribute('href'),location.href).pathname.match(/^\/([^/]+)\/status\/(\d+)\/(photo|video)\/(\d+)/);} catch (_) {}
+            const image=link.querySelector('img[src*="pbs.twimg.com"]');
+            if (!match || match[1].toLowerCase()!==state.username.toLowerCase() || !image) continue;
+            const item={id:match[2],username:state.username,url:image.src,video:match[3]==='video',index:Number(match[4])};state.dom.set(item.id+':'+item.index,item);state.allowed.add(item.id);
+        }
+        if (!root.getAttribute('data-cpft-timeline')?.startsWith('urt:videos:')) return;
+        for (const cell of root.querySelectorAll('[data-href*="/status/"]')) {
+            let match;try {match=new URL(cell.getAttribute('data-href'),location.href).pathname.match(/^\/([^/]+)\/status\/(\d+)/);} catch (_) {}
+            if (!match || match[1].toLowerCase()!==state.username.toLowerCase()) continue;
+            const image=[...cell.querySelectorAll('img[src*="pbs.twimg.com"]')].find(node=>!node.closest('[data-slot="embedded-tweet-frame"]') && /\/(?:media|[^/]*video_thumb)\//.test(node.src));
+            const url=cell.querySelector('video[poster]')?.poster || image?.src;if (!url) continue;
+            const item={id:match[2],username:state.username,url,video:true,index:1};state.dom.set(item.id+':1',item);state.allowed.add(item.id);
+        }
+    }
+    function unifiedMediaCursor(value) {
+        const queue=[value],seen=new Set();let cursor='';
+        for (let i=0;i<queue.length && i<12000;i++) {
+            const item=queue[i];if (!item || typeof item!=='object' || seen.has(item)) continue;seen.add(item);
+            if (/bottom/i.test(item.cursor_type || item.cursorType || '') && typeof (item.value || item.cursor)==='string') cursor=item.value || item.cursor;
+            if (typeof item.end_cursor==='string') cursor=item.end_cursor;
+            if (typeof item.bottom_cursor==='string') cursor=item.bottom_cursor;
+            for (const [key,child] of Object.entries(item)) if (!key.startsWith('__') && child && typeof child==='object') queue.push(child);
+        }
+        return cursor;
+    }
+    function primeUnifiedMediaSources(state, owner) {
+        if (!owner?.node?.params || !owner.variables) return;
+        for (const [kind,name,id] of [['media','UserPhotoTimeline','ODA9p-tqVht2uMkc9KK47A'],['video','UserVideoTimeline','WIJix2SUP1UzDbU1cE5M0w']]) {
+            if (state.owners.has(kind)) continue;
+            const native=owner.node.params.name===name;
+            const node=native ? owner.node : {...owner.node,params:{...owner.node.params,id,name,operationKind:'query',text:null}};
+            const retryAt=unifiedMediaCooldowns[unifiedMediaCooldownKey(state,kind)]||0;
+            state.owners.set(kind,{owner:{...owner,node,variables:{...owner.variables,screenName:state.username,cursor:null}},raw:true,busy:false,cursor:null,primed:false,failed:retryAt>Date.now(),retryAt,rateLimited:retryAt>Date.now(),failures:retryAt>Date.now()?1:0,failedRequest:{more:false,cursor:null}});
+        }
+    }
+    function collectUnifiedMediaPayload(state,payload) {
+        state.raw ||= new Map();const queue=[payload],seen=new Set();
+        for (let i=0;i<queue.length && i<12000;i++) {
+            const item=queue[i];if (!item || typeof item!=='object' || seen.has(item)) continue;seen.add(item);
+            if (item.__typename==='Tweet' && /^\d+$/.test(String(item.rest_id || ''))) {const id=String(item.rest_id);state.allowed.add(id);state.raw.set(id,item);}
+            for (const [key,value] of Object.entries(item)) if (!/quoted|__fragment|__owner/.test(key) && value && typeof value==='object') queue.push(value);
+        }
+    }
+    function unifiedMediaRequest(state,kind,more=false) {
+        const data=state.owners.get(kind),environment=modernRelayRuntime?.environment,retry=Boolean(data?.failed);
+        if(retry&&Date.now()<(data.retryAt||0))return;
+        if(retry)more=data.failedRequest?.more||false;
+        if(!data||data.busy||(more&&data.done)||(!more&&data.primed&&!retry)||(data.raw?typeof environment?.getNetwork!=='function':typeof environment?.execute!=='function'))return;
+        if(more&&!data.cursor&&!retry)return;
+        const cursor=retry?data.failedRequest?.cursor:more?data.cursor:data.owner.variables.cursor||null;
+        const variables={...data.owner.variables,cursor};
+        const request={...data.owner,variables,identifier:String(data.owner.node.params.id||data.owner.node.params.name)+JSON.stringify(variables),cacheConfig:{...data.owner.cacheConfig,force:true}};
+        const operation={request,fragment:{dataID:'client:root',node:request.node.fragment,variables,owner:request},root:{dataID:'client:root',node:request.node.operation,variables},variables};
+        data.busy=true;data.primed=true;data.failed=false;
+        const failed=error=>failUnifiedMediaRequest(state,kind,data,error,{more,cursor});
+        try {
+            const observable=data.raw?environment.getNetwork().execute(request.node.params,variables,request.cacheConfig):environment.execute({operation});
+            observable.subscribe({next(payload){
+                if(payload?.errors?.length){failed(new Error(payload.errors.map(error=>error.message||error.code||'Query failed').join('; ')));if(!payload.data)return;}
+                const next=unifiedMediaCursor(payload);if(next)data.cursor=next;
+                collectUnifiedMediaPayload(state,payload);
+                queueMicrotask(()=>{if(unifiedMediaLocation().pathname.toLowerCase()==='/'+state.username.toLowerCase()+'/media')refreshUnifiedMedia();});
+            },error:failed,complete(){data.busy=false;if(!data.failed){data.failures=0;data.retryAt=0;data.rateLimited=false;if(more&&data.cursor===cursor)data.done=true;delete unifiedMediaCooldowns[unifiedMediaCooldownKey(state,kind)];}}});
+        }catch(error){failed(error);}
+    }
+    function unifiedMediaModeTab() {return [...document.querySelectorAll('main [role="tablist"] [role="tab"]')].at(-1) || null;}
+    function autoLoadUnifiedMedia(state,panel) {
+        if (!panel.isConnected || unifiedMediaLocation().pathname.toLowerCase()!=='/'+state.username.toLowerCase()+'/media') return;
+        if ([...state.owners.values()].some(data=>data.busy)) return;
+        const sentinel=panel.querySelector('.x-unified-media-sentinel');if (!sentinel || sentinel.getBoundingClientRect().top>window.innerHeight+600) return;
+        for (const [kind,data] of state.owners) if ((state.mode==='mixed' || state.mode==='photo' && kind==='media' || state.mode==='video' && kind==='video') && data.cursor && !data.done && !data.failed) unifiedMediaRequest(state,kind,true);
+    }
+    function unifiedMediaRender(state, root, source) {
+        let panel=root.parentElement.querySelector(':scope > .x-unified-media-panel');
+        if (!panel) {panel=document.createElement('div');panel.className='x-unified-media-panel';root.parentElement.insertBefore(panel,root);}
+        root.setAttribute('data-x-unified-native','');root.parentElement.setAttribute('data-x-unified-host','');
+        endUnifiedMediaOpening();
+        const available=unifiedMediaRecords(state,source).filter(media=>state.mode==='photo' ? !media.video : state.mode==='video' ? media.video : true),counts=new Map(),seenPosts=new Set();
+        for (const item of available) counts.set(item.id,(counts.get(item.id) || 0)+1);
+        const records=available.filter(media=>{if (seenPosts.has(media.id)) return false;seenPosts.add(media.id);return true;});
+        const ready=state.owners.has('media') && state.owners.has('video');
+        if (!ready) {
+            const text=state.selectionFailed ? userSettings.language==='J' ? 'メディアを取得できませんでした。ページを再読み込みしてください。' : userSettings.language==='K' ? '미디어를 가져오지 못했습니다. 페이지를 새로고침해 주세요.' : 'Media could not be loaded. Please reload the page.' : userSettings.language==='J' ? 'メディアを読み込んでいます…' : userSettings.language==='K' ? '미디어를 불러오는 중입니다…' : 'Loading media…';if (panel.textContent!==text) panel.textContent=text;return;
+        }
+        let grid=panel.querySelector('.x-unified-media-tiles');
+        if (!grid) {panel.textContent='';grid=document.createElement('div');grid.className='x-unified-media-tiles';panel.appendChild(grid);}
+        const existing=new Map([...grid.children].map(node=>[node.dataset.mediaKey,node]));let anchor=grid.firstElementChild;
+        const wanted=new Set();
+        for (const media of records) {
+            const key=media.id+':'+media.index;wanted.add(key);let tile=existing.get(key);
+            if (!tile) {
+                tile=document.createElement('a');tile.dataset.mediaKey=key;tile.setAttribute('data-testid','tweetPhoto');tile.href='/'+media.username+'/status/'+media.id+'/'+(media.video ? 'video/' : 'photo/')+media.index;
+                const image=document.createElement('img');image.src=media.url;image.alt=media.video ? 'Video' : 'Photo';image.loading='lazy';tile.appendChild(image);
+                if (media.video) {const label=document.createElement('span');label.className='x-unified-video-label';label.textContent='▶';tile.appendChild(label);}
+            }
+            let stack=tile.querySelector('.x-unified-stack-badge');
+            if ((counts.get(media.id) || 0)>1) {
+                if (!stack) {stack=document.createElementNS('http://www.w3.org/2000/svg','svg');stack.setAttribute('viewBox','0 0 24 24');stack.setAttribute('aria-hidden','true');stack.setAttribute('class','x-unified-stack-badge');stack.innerHTML='<path d="M2 8.5C2 7.12 3.12 6 4.5 6h11C16.88 6 18 7.12 18 8.5v11c0 1.38-1.12 2.5-2.5 2.5h-11C3.12 22 2 20.88 2 19.5v-11zM19.5 4c.28 0 .5.22.5.5v13.45c1.14-.23 2-1.24 2-2.45v-11C22 3.12 20.88 2 19.5 2h-11c-1.21 0-2.22.86-2.45 2H19.5z"/>';tile.appendChild(stack);}
+            } else stack?.remove();
+            if (tile!==anchor) grid.insertBefore(tile,anchor);anchor=tile.nextElementSibling;
+        }
+        for (const [key,node] of existing) if (!wanted.has(key)) node.remove();
+        let button=panel.querySelector('.x-unified-media-more');
+        if (!button) {button=document.createElement('button');button.type='button';button.className='x-unified-media-more';button.addEventListener('click',()=>{const retrying=[...state.owners.values()].some(data=>data.failed);for(const [kind,data] of state.owners){if(retrying){if(data.failed)unifiedMediaRequest(state,kind);}else unifiedMediaRequest(state,kind,true);}});panel.appendChild(button);}
+        let sentinel=panel.querySelector('.x-unified-media-sentinel');
+        if (!sentinel) {
+            sentinel=document.createElement('div');sentinel.className='x-unified-media-sentinel';sentinel.setAttribute('aria-hidden','true');sentinel.style.height='1px';panel.appendChild(sentinel);
+            if (typeof IntersectionObserver==='function') {const observer=new IntersectionObserver(entries=>{if (!panel.isConnected) {observer.disconnect();return;}if (entries.some(entry=>entry.isIntersecting)) autoLoadUnifiedMedia(state,panel);},{rootMargin:'600px'});observer.observe(sentinel);}
+        }
+        const failedSources=[...state.owners.values()].filter(data=>data.failed),failed=failedSources.length>0;
+        const wait=failed?Math.max(0,Math.ceil((Math.min(...failedSources.map(data=>data.retryAt||0))-Date.now())/1000)):0;
+        let notice=panel.querySelector('.x-unified-media-notice');
+        if(failed){
+            if(!notice){notice=document.createElement('p');notice.className='x-unified-media-notice';panel.appendChild(notice);}
+            const rate=failedSources.some(data=>data.rateLimited);
+            const message=rate?(userSettings.language==='J'?'Xの取得制限（HTTP 429）で未取得のメディアがあります。解除時刻は不明です。時間をおいて手動で再試行してください。':userSettings.language==='K'?'X의 조회 제한(HTTP 429)으로 일부 미디어를 가져오지 못했습니다. 해제 시각은 확인되지 않았습니다. 잠시 후 수동으로 다시 시도해 주세요.':'Some media could not be loaded due to X rate limits (HTTP 429). The reset time is unknown. Try again later.'):(userSettings.language==='J'?'一部のメディアを取得できませんでした。時間をおいて再試行してください。':userSettings.language==='K'?'일부 미디어를 가져오지 못했습니다. 잠시 후 다시 시도해 주세요.':'Some media could not be loaded. Please try again later.');
+            if(notice.textContent!==message)notice.textContent=message;
+        }else notice?.remove();
+        const text=failed?(userSettings.language==='J'?'もう一度読み込む':userSettings.language==='K'?'다시 불러오기':'Try again'):(userSettings.language==='J'?'さらに読み込む':userSettings.language==='K'?'더 불러오기':'Load more');
+        if(button.textContent!==text)button.textContent=text;
+        const title=wait>0?(userSettings.language==='J'?'連続取得を避けるため、一時的に待機しています。':userSettings.language==='K'?'연속 요청을 줄이기 위해 잠시 대기하고 있습니다.':'Waiting briefly to avoid repeated requests.'):'';
+        if(button.title!==title)button.title=title;
+
+        button.style.display=failed ? '' : 'none';
+        button.disabled=wait>0 || [...state.owners.values()].some(data=>data.busy) || (!failed && ![...state.owners.values()].some(data=>data.cursor && !data.done));
+        if (!records.length) grid.setAttribute('data-x-media-empty','');else grid.removeAttribute('data-x-media-empty');
+        if (!state.autoScheduled) {state.autoScheduled=true;setTimeout(()=>{state.autoScheduled=false;autoLoadUnifiedMedia(state,panel);},80);}
+    }
+    function refreshNativePhotosOnly(username,viewer) {
+        if(!username||!isEnabled(userSettings.openMediaFromPhoto)||!isNewXUi()||!/^\/[^/]+\/media\/?$/.test(unifiedMediaLocation().pathname))return false;
+        const key=viewer.toLowerCase()+':'+username.toLowerCase(),choice=unifiedMediaChoice?.key===key?unifiedMediaChoice.mode:null;
+        const mode=choice||unifiedMediaIntent(username)||new URLSearchParams(unifiedMediaLocation().search).get('filter')||'photo';
+        if(mode!=='photo'&&mode!=='mixed')return false;
+        endUnifiedMediaOpening();
+        const roots=[...document.querySelectorAll('[data-x-unified-native]')],photoReady=[...document.querySelectorAll('[data-cpft-timeline]')].some(root=>/^urt:(?:photos|media):/i.test(root.getAttribute('data-cpft-timeline')||''));
+        if(!photoReady&&roots.some(root=>root.getAttribute('data-cpft-timeline')?.startsWith('urt:videos:')))return true;
+        for(const root of roots)root.removeAttribute('data-x-unified-native');
+        for(const host of document.querySelectorAll('[data-x-unified-host]'))host.removeAttribute('data-x-unified-host');
+        for(const panel of document.querySelectorAll('.x-unified-media-panel'))panel.remove();
+        const tab=unifiedMediaModeTab(),menu=tab&&[...document.querySelectorAll('[role="menu"]')].find(item=>item.getAttribute('aria-labelledby')===tab.id);
+        menu?.querySelector('.x-unified-media-choice')?.remove();updateUnifiedLiveMenu(menu);
+        const old=unifiedMediaStates.get(key);if(old){old.mode='photo';old.route=unifiedMediaLocation().pathname+unifiedMediaLocation().search;}
+        unifiedMediaChoice=null;return true;
+    }
+
+    function refreshUnifiedMedia() {
+        const username=unifiedMediaProfile(),viewer=modernXViewerHandle();
+        if(username&&viewer&&isNewXUi()&&/^\/[^/]+\/media\/?$/.test(unifiedMediaLocation().pathname)&&!new URLSearchParams(unifiedMediaLocation().search).has('filter')){
+            const key=viewer.toLowerCase()+':'+username.toLowerCase();if(unifiedMediaMigration!==key){const plan=planUnifiedMediaNavigation(unifiedMediaLocation().pathname,unifiedMediaLocation().search);if(modernXRouterNavigate(unifiedMediaLocation().pathname,plan.search,plan.state,true)){unifiedMediaMigration=key;beginUnifiedMediaOpening(unifiedMediaLocation().pathname,plan.search);}}
+        }
+        if(refreshNativePhotosOnly(username,viewer))return;
+        if (!username || !viewer || !isNewXUi() || !/^\/[^/]+\/media\/?$/.test(unifiedMediaLocation().pathname)) {
+            const previousMedia=[...document.querySelectorAll('[data-x-unified-native]')].filter(root=>username&&unifiedMediaNativeRoot(root,username));
+            const allReady=username&&[...document.querySelectorAll('[data-cpft-timeline]')].some(root=>root.getAttribute('data-cpft-timeline').toLowerCase()==='urt:profile-all:'+username.toLowerCase());
+            if(username&&viewer&&isNewXUi()&&/^\/[^/]+\/all\/?$/.test(unifiedMediaLocation().pathname)&&previousMedia.length&&!allReady) return;
+            for (const root of document.querySelectorAll('[data-x-unified-native]')) root.removeAttribute('data-x-unified-native');
+            for (const host of document.querySelectorAll('[data-x-unified-host]')) host.removeAttribute('data-x-unified-host');
+            for (const panel of document.querySelectorAll('.x-unified-media-panel')) panel.remove();
+            document.documentElement.classList.remove('x-unified-media-auto');
+            if (!username || !viewer || !isNewXUi()) return;
+            rememberUnifiedMediaTemplate();
+        }
+        if (!document.getElementById('x-unified-media-style')) {
+            const style=document.createElement('style');style.id='x-unified-media-style';
+            style.textContent='html.x-unified-media-auto [role="menu"]{visibility:hidden!important}[data-x-unified-host]{position:relative}[data-x-unified-native]{display:none!important}.x-unified-media-panel{padding:4px 0;min-height:120px;text-align:center;color:var(--x-fg-secondary,#71767b)}.x-unified-media-tiles{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px}.x-unified-media-tiles>a{display:block;position:relative;aspect-ratio:1;overflow:hidden}.x-unified-media-tiles img{width:100%;height:100%;object-fit:cover}.x-unified-stack-badge{position:absolute;bottom:6px;right:6px;width:22px;height:22px;fill:#fff;filter:drop-shadow(0 1px 2px #000d) drop-shadow(0 0 1px #0009);pointer-events:none}.x-unified-video-label{position:absolute;left:6px;bottom:6px;background:#000a;color:#fff;border-radius:4px;padding:2px 5px;font:12px sans-serif}.x-unified-media-more{margin:14px auto;padding:7px 16px;border:1px solid currentColor;border-radius:20px;background:transparent;color:inherit;font:12px sans-serif;cursor:pointer}';
+            (document.head || document.documentElement).appendChild(style);
+        }
+        const key=viewer.toLowerCase()+':'+username.toLowerCase();let state=unifiedMediaStates.get(key);
+        const route=unifiedMediaLocation().pathname+unifiedMediaLocation().search;
+        if (!state) {state={username,mode:'mixed',route:'',owners:new Map(),allowed:new Set(),opening:null};unifiedMediaStates.set(key,state);}
+        if (state.route!==route||unifiedMediaChoice?.key===key) {state.route=route;if (!(state.waitingKind && state.mode==='mixed')) state.mode=(unifiedMediaChoice?.key===key?unifiedMediaChoice.mode:null)||unifiedMediaIntent(username)||new URLSearchParams(unifiedMediaLocation().search).get('filter')||'mixed';unifiedMediaChoice=null;}
+        if(isEnabled(userSettings.openMediaFromPhoto)&&state.mode==='mixed')state.mode='photo';
+        const tab=unifiedMediaModeTab(),menu=tab && [...document.querySelectorAll('[role="menu"]')].find(node=>node.getAttribute('aria-labelledby')===tab.id);
+        if (['mixed','photo','video'].includes(state.mode) && /^\/[^/]+\/media\/?$/.test(unifiedMediaLocation().pathname)) {
+            const label=tab?.querySelector('.pe-2'),text=state.mode==='photo' ? userSettings.language==='J' ? '画像' : userSettings.language==='K' ? '사진' : 'Photos' : state.mode==='video' ? userSettings.language==='J' ? '動画' : userSettings.language==='K' ? '동영상' : 'Videos' : userSettings.language==='J' ? 'メディア' : userSettings.language==='K' ? '미디어' : 'Media';
+            if (label && label.textContent!==text) label.textContent=text;
+        }
+        updateUnifiedLiveMenu(menu);
+        if(menu&&isEnabled(userSettings.openMediaFromPhoto))menu.querySelector('.x-unified-media-choice')?.remove();
+        if (menu && !isEnabled(userSettings.openMediaFromPhoto) && !menu.querySelector('.x-unified-media-choice')) {
+            const source=[...menu.querySelectorAll('[role="menuitemradio"]')].find(node=>/^(?:動画|Videos?|동영상)$/i.test(node.textContent.trim()));
+            if (source) {
+                const item=source.cloneNode(true);item.removeAttribute('id');item.classList.add('x-unified-media-choice');item.setAttribute('aria-checked',String(state.mode==='mixed'));item.setAttribute('data-checked',String(state.mode==='mixed'));
+                const label=[...item.querySelectorAll('span')].find(node=>!node.children.length && node.textContent.trim());if (label) label.textContent=userSettings.language==='J' ? 'メディア' : userSettings.language==='K' ? '미디어' : 'Media';
+                item.querySelectorAll('svg').forEach(node=>node.style.visibility=state.mode==='mixed' ? '' : 'hidden');
+                item.addEventListener('click',event=>{event.preventDefault();event.stopPropagation();state.mode='mixed';unifiedMediaChoice={key,mode:'mixed'};item.closest('[role="menu"]')?.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));navigate('/'+username+'/media','?view=mixed');});source.parentElement.insertBefore(item,source);
+            }
+        }
+        if (!/^\/[^/]+\/media\/?$/.test(unifiedMediaLocation().pathname)) return;
+        discoverModernTimelines();const root=document.querySelector('main [data-cpft-timeline]');
+        if(state.mode==='live'||state.mode==='photo'&&isEnabled(userSettings.openMediaFromPhoto)||state.mode==='video'&&!isEnabled(userSettings.videoTabGrid)) {
+            if(root?.hasAttribute('data-x-unified-native')&&(state.mode==='video'&&!root.getAttribute('data-cpft-timeline')?.startsWith('urt:videos:')||state.mode==='photo'&&root.getAttribute('data-cpft-timeline')?.startsWith('urt:videos:')))return;
+            endUnifiedMediaOpening();root?.removeAttribute('data-x-unified-native');root?.parentElement?.removeAttribute('data-x-unified-host');root?.parentElement?.querySelector(':scope > .x-unified-media-panel')?.remove();return;
+        }
+        const source=modernXSource();
+        if (source && unifiedMediaTemplate?.viewer===viewer.toLowerCase()) primeUnifiedMediaSources(state,unifiedMediaTemplate.owner);
+        if (!root || !source || !unifiedMediaNativeRoot(root,state.username)) return;
+        const items=modernXProps(root,props=>Array.isArray(props.items) ? props.items : null,20) || [];
+        unifiedMediaEntries(items,source,state.allowed);
+        unifiedMediaCapture(root,state);
+        const owner=items.find(item=>item.__fragmentOwner?.node?.params)?.__fragmentOwner;
+        if (owner && /Media|Photo|Video/.test(owner.node.params.name)) {
+            const kind=/Video/.test(owner.node.params.name) ? 'video' : 'media',old=state.owners.get(kind);
+            if(!old)state.owners.set(kind,{owner,raw:true,busy:false,cursor:null,primed:true,nativeAdopted:true});else if(!old.busy&&!old.nativeAdopted){old.owner=owner;old.raw=true;old.primed=true;old.failed=false;old.nativeAdopted=true;}
+        }
+        if (state.mode!=='live') primeUnifiedMediaSources(state,owner);
+        if (state.mode==='live') {
+            endUnifiedMediaOpening();
+            root.removeAttribute('data-x-unified-native');root.parentElement.removeAttribute('data-x-unified-host');root.parentElement.querySelector(':scope > .x-unified-media-panel')?.remove();return;
+        }
+        unifiedMediaRender(state,root,source);
+        requestUnifiedMediaSources(state);
+    }
+    document.addEventListener('click',event=>{
+        const link=event.target?.closest?.('a[href]');if (link) {try {if (!/^\/[^/]+\/media\/?$/.test(new URL(link.getAttribute('href'),location.href).pathname)) endUnifiedMediaOpening();} catch (_) {}}
+        const item=event.target?.closest?.('[role="menuitemradio"]');if (!item || item.classList.contains('x-unified-media-choice')) return;
+        const username=unifiedMediaProfile(),viewer=modernXViewerHandle(),tab=unifiedMediaModeTab();if (!username || !viewer || item.closest('[role="menu"]')?.getAttribute('aria-labelledby')!==tab?.id) return;
+        const key=viewer.toLowerCase()+':'+username.toLowerCase(),state=unifiedMediaStates.get(key);if (state?.opening) return;
+        const text=item.textContent.trim(),mode=/^(?:動画|Videos?|동영상)$/i.test(text) ? 'video' : /^(?:画像|写真|Photos?|Images?|사진|이미지)$/i.test(text) ? 'photo' : 'live';
+        if(mode==='video'&&isEnabled(userSettings.videoTabGrid)){event.preventDefault();event.stopImmediatePropagation();item.closest('[role="menu"]')?.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));navigate('/'+username+'/media','?filter=video');return;}
+        try{window.history.replaceState({...window.history.state,__xUnifiedMedia:null},'',location.href);}catch(_){}
+        unifiedMediaChoice={key,mode};if (state) {state.mode=mode;state.waitingKind=null;}
+    },true);
+
+    function modernXProfileHeader() {
+        const main = document.querySelector('main');
+        if (!main?.querySelector('[data-slot="xds-button"], [data-cpft-timeline]')) return null;
+        const title = main.querySelector('h1');
+        if (!title || title.closest('article')) return null;
+        let candidate = null;
+        for (let host = title.parentElement; host && host !== main; host = host.parentElement) {
+            if (host.querySelector('[role="tablist"], article')) return candidate;
+            if (host.querySelector('a[href$="/photo"] img[alt^="@"]')) candidate = host;
+        }
+        return candidate;
+    }
+
+    function modernXProfileAction(header) {
+        if (!header) return null;
+        const edit=header.querySelector('a[data-testid="editProfileButton"], a[href$="/settings/profile"]');
+        if (edit) return edit;
+        const row=header.querySelector('a[href$="/photo"]')?.parentElement;
+        return row && [...row.querySelectorAll('button')].at(-1) || null;
+    }
+
+    function applyModernXStructure() {
+        discoverModernTimelines();
+        const main = document.querySelector('main');
+        if (!main?.querySelector('[data-slot="xds-button"], [data-cpft-timeline]')) return false;
+        if (!main.hasAttribute('data-testid')) main.setAttribute('data-testid', 'primaryColumn');
+        const header = modernXProfileHeader();
+        if (header) {
+            header.setAttribute('data-x-profile-header', '');
+            const name = header.querySelector('h1')?.parentElement?.parentElement;
+            if (name && !name.hasAttribute('data-testid')) name.setAttribute('data-testid', 'UserName');
+            const description = [...header.querySelectorAll('div.whitespace-pre-wrap')].find(node => !node.closest('[data-testid="UserName"]'));
+            if (description) description.setAttribute('data-testid', 'UserDescription');
+        }
+        for (const article of main.querySelectorAll('article')) {
+            if (article.querySelector('article')) { article.removeAttribute('data-testid'); continue; }
+            if (article.closest('[data-slot="embedded-tweet-frame"]')) continue;
+            const cell = article.closest('[data-navigation-stop][data-href]') || article.parentElement;
+            if (!cell) continue;
+            cell.setAttribute('data-testid', 'cellInnerDiv');
+            if (location.pathname.startsWith('/notifications')) continue;
+            article.setAttribute('data-testid', 'tweet');
+            const text = [...article.querySelectorAll('div.whitespace-pre-wrap')].find(node => !node.closest('[data-slot="embedded-tweet-frame"]') && node.hasAttribute('lang')) ||
+                [...article.querySelectorAll('div.whitespace-pre-wrap')].find(node => !node.closest('[data-slot="embedded-tweet-frame"]') && !/^(?:返信先|Replying to|답글 대상)[:：]/i.test(node.textContent.trim()));
+            if (text) text.setAttribute('data-testid', 'tweetText');
+            const name = article.querySelector('.x-middot-group') || article.querySelector('[data-anchor-to-hovered-child]');
+            if (name) name.setAttribute('data-testid', 'User-Name');
+            const more = [...article.querySelectorAll('button[aria-haspopup="menu"]')].find(node=>!node.closest('[data-engagement-action], [data-slot="embedded-tweet-frame"]') && (node.querySelector('use[href="#icon-more-dots-hor"]') || /もっと|more|더 보기/i.test(node.getAttribute('aria-label') || '')));
+            if (more) more.setAttribute('data-testid','caret');
+            const status = [...article.querySelectorAll('a[href*="/status/"]')].find(link => {
+                if (link.closest('[data-slot="embedded-tweet-frame"]')) return false;
+                try { return /^\/[^/]+\/status\/\d+\/?$/.test(new URL(link.getAttribute('href'), location.href).pathname); } catch (_) { return false; }
+            });
+            if (status && !status.querySelector('time')) {
+                const marker = document.createElement('time'); marker.setAttribute('datetime', ''); marker.hidden = true; status.appendChild(marker);
+            }
+            const icon = [...cell.querySelectorAll('svg[data-icon^="icon-repost"]')].find(node => !node.closest('[data-engagement-action], [data-slot="embedded-tweet-frame"]'));
+            let social = icon?.closest('div');
+            while (social && social !== cell && !social.querySelector('a[href]')) social = social.parentElement;
+            if (social?.contains(article)) social = null;
+            if (social) social.setAttribute('data-testid', 'socialContext');
+            const reply = [...article.querySelectorAll('div')].find(node => /^(?:返信先|Replying to|답글 대상)[:：]?\s/.test(node.textContent.trim()) && node.querySelector('a[href]') && !node.querySelector('div'));
+            if (reply) reply.setAttribute('data-x-reply-context', '');
+        }
+        for (const menu of document.querySelectorAll('[role="menu"]')) {
+            for (const item of menu.querySelectorAll('[role="menuitem"]')) {
+                if (item.hasAttribute('data-testid') || item.matches('[class*="x-custom-extras"]')) continue;
+                const text = item.textContent.trim();
+                let testId = '';
+                if (/^(?:リポストを取り消す|リツイートを取り消す|Undo repost|Undo Retweet|재게시 취소|리트윗 취소)$/i.test(text)) testId = 'unretweetConfirm';
+                else if (/^(?:リポスト|リツイート|Repost|Retweet|재게시|리트윗)$/i.test(text)) testId = 'retweetConfirm';
+                else if (/@[a-z0-9_]+/i.test(text) && /ミュートを解除|Unmute|뮤트 해제/i.test(text)) testId = 'unmute';
+                else if (/@[a-z0-9_]+/i.test(text) && /ミュート|Mute|뮤트/i.test(text)) testId = 'mute';
+                else if (/@[a-z0-9_]+/i.test(text) && /ブロック解除|Unblock|차단 해제/i.test(text)) testId = 'unblock';
+                else if (/@[a-z0-9_]+/i.test(text) && /ブロック|Block|차단/i.test(text)) testId = 'block';
+                if (testId) item.setAttribute('data-testid', testId);
+            }
+        }
+        return true;
+    }
+
+    function positionModernXShortcuts() {
+        const header = modernXProfileHeader();
+        const wrapper = document.querySelector('.x-profile-shortcut-wrapper');
+        const following = header && [...header.querySelectorAll('a[href]')].find(link => {
+            try { return /^\/[^/]+\/following\/?$/.test(new URL(link.getAttribute('href'), location.href).pathname); } catch (_) { return false; }
+        });
+        if (!wrapper?.parentElement || !following) return;
+        const host = wrapper.parentElement.getBoundingClientRect(), stats = following.getBoundingClientRect();
+        const edge = header.getBoundingClientRect();
+        const values = {position: 'absolute', top: (stats.top + stats.height / 2 - host.top - 11) + 'px', right: (host.right - edge.right + 8) + 'px', bottom: 'auto'};
+        for (const [key, value] of Object.entries(values)) if (wrapper.style[key] !== value) wrapper.style[key] = value;
+    }
+
+    function positionModernXControls() {
+        compactModernProfileActions();
+        positionModernXShortcuts();
+        const header = modernXProfileHeader();
+        const action = modernXProfileAction(header);
+        if (!action) return;
+        const row = header.querySelector('a[href$="/photo"]')?.parentElement;
+        if (!row || !header.contains(row)) return;
+        if (row.style.paddingBottom !== '28px') row.style.paddingBottom = '28px';
+        for (const [selector, right, offset] of [
+            ['.x-custom-extras-settings-wrapper', 35, 7],
+            ['.x-profile-settings-wrapper', 8, 5],
+            ['#x-private-profile-anchor', 72, 7]
+        ]) {
+            const wrapper = document.querySelector(selector);
+            if (!wrapper || !wrapper.parentElement) continue;
+            const host = wrapper.parentElement.getBoundingClientRect(), rect = action.getBoundingClientRect();
+            const values = {position: 'absolute', top: (rect.bottom - host.top + offset) + 'px', right: (host.right - rect.right + right) + 'px', bottom: 'auto'};
+            for (const [key, value] of Object.entries(values)) if (wrapper.style[key] !== value) wrapper.style[key] = value;
+        }
+    }
+
 
     
     
@@ -39,6 +1150,7 @@
         main.setAttribute('data-testid', 'primaryColumn');
 
         for (const article of main.querySelectorAll('article')) {
+            if (article.querySelector('article') || article.closest('[data-slot="embedded-tweet-frame"]')) continue;
             article.setAttribute('data-testid', 'tweet');
             const cell = article.closest(
                 '[role="link"][data-href*="/status/"]'
@@ -72,7 +1184,7 @@
             if (nameGroup) nameGroup.setAttribute('data-testid', 'User-Name');
 
             const tweetText = Array.from(article.querySelectorAll(
-                '.whitespace-pre-wrap.wrap-break-word'
+                '[data-testid="tweetText"], .whitespace-pre-wrap.wrap-break-word'
             )).find(node =>
                 !node.closest('[data-slot="embedded-tweet-frame"]')
             );
@@ -162,68 +1274,6 @@
 
         return true;
     }
-
-    // ============================================================
-    // ★ USER SETTINGS ★
-    //
-    // 以下の値は初回インストール時のデフォルト設定です。
-    // 設定ボタンから一度保存すると、保存された設定が優先されます。
-    //
-    // The values below are the defaults used on first install.
-    // Once saved from the Settings button, the saved settings take priority.
-    // ============================================================
-
-    // プロフの基本タブを「すべて」に / Set default profile tab to “All”
-    const DEFAULT_OPEN_PROFILE_FROM_ALL = 'O';
-
-    // メディアの基本タブを「写真」に / Set default media tab to “Photos”
-    const DEFAULT_OPEN_MEDIA_FROM_PHOTO = 'X';
-
-    // 写真・動画の個別ボタンを表示 / Show Photos・Videos buttons
-    const DEFAULT_SHOW_MEDIA_BUTTONS = 'O';
-
-    // いいね欄への移動ボタンを表示 / Show Likes navigation button
-    const DEFAULT_SHOW_LIKES_BUTTON = 'O';
-
-    // ============================================================
-
-    // 「すべて」で他者宛の返信を隠す / Hide replies to others in “All”
-    const DEFAULT_HIDE_OTHER_MENTIONS_IN_ALL = 'O';
-
-    // フォロー中の人宛の返信も隠す / Hide replies to followed users
-    const DEFAULT_HIDE_FOLLOWED_MENTIONS_IN_ALL = 'X';
-
-    // 返信を隠したポストに目印 / Mark posts with hidden replies
-    const DEFAULT_SHOW_HIDDEN_REPLY_MARKER = 'O';
-
-    // ホームで未フォロー宛の返信を隠す / Hide replies to non-follows in Home
-    const DEFAULT_HIDE_UNFOLLOWED_MENTIONS_IN_HOME = 'X';
-
-    // ============================================================
-
-    // ポスト内のメディアをグリッドに / Show post media in a grid
-    const DEFAULT_REVERT_MEDIA_CAROUSEL = 'X';
-
-    // リポスト（リツイート）時刻表示 / Show repost (retweet) Timestamp
-    const DEFAULT_SHOW_REPOST_TIMESTAMP = 'X';
-
-    // 表示言語 / Language
-    const DEFAULT_MEDIA_BUTTON_LANGUAGE = 'J';
-
-    // ============================================================
-    // ボタンのポイントカラー / Button accent color
-    //
-    // 1 = Blue   #1d9bf0
-    // 2 = Yellow #ffd400
-    // 3 = Pink   #f91880
-    // 4 = Purple #7856ff
-    // 5 = Orange #ff7a00
-    // 6 = Green  #00ba7c
-    //
-    const DEFAULT_BUTTON_COLOR_THEME = 1;
-    //
-    // ============================================================
-
 
     // ============================================================
     // Base settings
@@ -353,9 +1403,18 @@
     }
 
     // ============================================================
-    if (redirectDirectMediaEntryToPhoto()) {
-        return;
+    function scheduleLegacyMediaEntry() {
+        if (!/^\/[^/]+\/media\/?$/.test(location.pathname)) return;
+        let attempts=0;
+        const check=()=>{
+            if (isNewXUi() || !/^\/[^/]+\/media\/?$/.test(location.pathname)) return;
+            const main=document.querySelector('[data-testid="primaryColumn"]');
+            if (main?.querySelector('[data-testid="UserName"], [data-testid="UserDescription"]')) {redirectDirectMediaEntryToPhoto();return;}
+            if (++attempts<50) setTimeout(check,100);
+        };
+        if (document.readyState==='loading') document.addEventListener('DOMContentLoaded',check,{once:true});else queueMicrotask(check);
     }
+    scheduleLegacyMediaEntry();
 
     const accentColors = {
         1: '#1d9bf0',
@@ -413,6 +1472,9 @@
     }
 
     let userSettings = {
+        videoTabGrid:normalizeOnOff(GM_getValue('videoTabGrid',DEFAULT_VIDEO_TAB_GRID),DEFAULT_VIDEO_TAB_GRID),
+        hideLiveStreams:normalizeOnOff(GM_getValue('hideLiveStreams',DEFAULT_HIDE_LIVE_STREAMS),DEFAULT_HIDE_LIVE_STREAMS),
+        moveProfileActions:normalizeOnOff(GM_getValue('moveProfileActions',DEFAULT_MOVE_PROFILE_ACTIONS),DEFAULT_MOVE_PROFILE_ACTIONS),
         openProfileFromAll: normalizeOnOff(
             GM_getValue(
                 'openProfileFromAll',
@@ -527,7 +1589,14 @@
     }
 
     function saveUserSettings(nextSettings) {
+        nextSettings.videoTabGrid=normalizeOnOff(nextSettings.videoTabGrid,userSettings.videoTabGrid);
+        nextSettings.hideLiveStreams=normalizeOnOff(nextSettings.hideLiveStreams,userSettings.hideLiveStreams);
+        GM_setValue('videoTabGrid',nextSettings.videoTabGrid);GM_setValue('hideLiveStreams',nextSettings.hideLiveStreams);
+        nextSettings.moveProfileActions=normalizeOnOff(nextSettings.moveProfileActions,userSettings.moveProfileActions);
+        GM_setValue('moveProfileActions',nextSettings.moveProfileActions);
         userSettings = {
+            videoTabGrid:nextSettings.videoTabGrid,hideLiveStreams:nextSettings.hideLiveStreams,
+            moveProfileActions:nextSettings.moveProfileActions,
             openProfileFromAll: normalizeOnOff(
                 nextSettings.openProfileFromAll,
                 DEFAULT_OPEN_PROFILE_FROM_ALL
@@ -733,6 +1802,9 @@
     // ============================================================
 
     function navigate(pathname, search = '') {
+        let statePatch=null;if(isNewXUi()){const plan=planUnifiedMediaNavigation(pathname,search);search=plan.search;statePatch=plan.state;}
+        if (isNewXUi()) {if (/^\/[^/]+\/media\/?$/.test(pathname)) beginUnifiedMediaOpening(pathname,search);else endUnifiedMediaOpening();}
+        if (isNewXUi() && modernXRouterNavigate(pathname,search,statePatch)) return;
         if (History_push) {
             const query = {};
 
@@ -1202,6 +2274,7 @@
     const initTimer =
         setInterval(
             function () {
+                if (isNewXUi()) { clearInterval(initTimer); return; }
                 tryPatchFeatureSwitch();
 
                 const historyReady =
@@ -1272,6 +2345,12 @@
     // ============================================================
 
     function getProfileUiContext() {
+        const modernHeader = modernXProfileHeader();
+        if (modernHeader) {
+            const tabList = document.querySelector('main [role="tablist"]');
+            const mediaTab = tabList && [...tabList.querySelectorAll('[role="tab"]')].at(-1);
+            if (tabList && mediaTab) return {mediaTab, tabList, host: modernHeader};
+        }
         const mediaTab =
             findMediaTab();
 
@@ -2600,6 +3679,14 @@
             openMediaFromPhotoRow
         );
 
+        const videoGridRow=createRow(({J:'動画タブをグリッドで表示',K:'동영상 탭을 그리드로 표시',E:'Show Videos as a grid',SC:'以网格显示视频',TC:'以網格顯示影片'})[userSettings.language]||'Show Videos as a grid');
+        const videoTabGridCheckbox=document.createElement('input');videoTabGridCheckbox.type='checkbox';videoTabGridCheckbox.checked=isEnabled(userSettings.videoTabGrid);
+        const liveHiddenRow=createRow(({J:'ライブ配信タブを非表示',K:'라이브 스트림 탭 숨기기',E:'Hide Live tab',SC:'隐藏直播标签页',TC:'隱藏直播分頁'})[userSettings.language]||'Hide live streams');
+        const hideLiveStreamsCheckbox=document.createElement('input');hideLiveStreamsCheckbox.type='checkbox';hideLiveStreamsCheckbox.checked=isEnabled(userSettings.hideLiveStreams);
+        for(const [row,input]of [[videoGridRow,videoTabGridCheckbox],[liveHiddenRow,hideLiveStreamsCheckbox]]) {
+            input.style.cssText='width:16px;height:16px;flex:0 0 16px;margin:0;accent-color:'+getAccentColor()+';cursor:pointer';row.appendChild(input);
+        }
+
         const openMediaFromPhotoNote =
             document.createElement('div');
 
@@ -2911,6 +3998,8 @@
         // Revert Media Carousel
         // --------------------------------------------------------
 
+        const actionMoveRow=createRow(({J:'DM・フォローボタンの位置を変更',K:'DM・팔로우 버튼의 위치 변경',E:'Reposition DM & Follow buttons',SC:'调整私信和关注按钮的位置',TC:'調整私訊和跟隨按鈕的位置'})[userSettings.language] || 'Reposition DM & Follow buttons');
+        const actionMoveCheckbox=document.createElement('input');actionMoveCheckbox.type='checkbox';actionMoveCheckbox.checked=isEnabled(userSettings.moveProfileActions);actionMoveCheckbox.style.cssText='width:16px;height:16px;flex:0 0 16px;margin:0;accent-color:'+getAccentColor()+';cursor:pointer';actionMoveRow.appendChild(actionMoveCheckbox);
         const revertMediaCarouselRow =
             createRow(
                 text.revertMediaCarousel
@@ -2968,6 +4057,8 @@
         popup.append(
             openMediaFromPhotoRow,
             openMediaFromPhotoNote,
+            videoGridRow,
+            liveHiddenRow,
             mediaRow,
             mediaNote,
             likesRow,
@@ -2977,6 +4068,7 @@
             showHiddenReplyMarkerRow,
             hideUnfollowedMentionsRow,
             secondSettingsSeparator,
+            actionMoveRow,
             revertMediaCarouselRow,
             repostTimestampRow,
             languageRow,
@@ -3177,6 +4269,9 @@
                     userSettings.openProfileFromAll;
 
                 saveUserSettings({
+                    videoTabGrid:videoTabGridCheckbox.checked?'O':'X',
+                    hideLiveStreams:hideLiveStreamsCheckbox.checked?'O':'X',
+                    moveProfileActions:actionMoveCheckbox.checked ? 'O' : 'X',
                     openProfileFromAll:
                         openProfileFromAllCheckbox.checked
                             ? 'O'
@@ -3245,6 +4340,7 @@
                 ensureSettingsButton();
                 refreshRepostTimestamps();
                 tryPatchFeatureSwitch();
+                compactModernProfileActions();
 
                 if (
                     previousOpenProfileFromAll !==
@@ -4252,6 +5348,13 @@
 
             time.style.fontWeight =
                 '400';
+            if (isNewXUi()) {
+                label.style.display = 'flex';
+                label.style.alignItems = 'center';
+                label.style.width = '100%';
+                time.style.marginLeft = '0px';
+                label.style.removeProperty('width');
+            }
 
             time.style.whiteSpace =
                 'nowrap';
@@ -7744,7 +8847,8 @@
                 }
 
                 // Normal click → selected default Media view
-                if (
+                if (isNewXUi()) {navigate(path);}
+                else if (
                     isEnabled(
                         userSettings.openMediaFromPhoto
                     )
@@ -7890,6 +8994,10 @@
     const hiddenReplyMarkerClass =
         'x-hidden-reply-marker';
 
+    ensureNativeRowStyle();
+    const nativeReplyStyle=document.createElement('style');
+    nativeReplyStyle.textContent='.x-native-all-reply-hidden{display:none!important}';
+    (document.head || document.documentElement).appendChild(nativeReplyStyle);
     const hiddenOtherMentionStyle =
         document.createElement('style');
 
@@ -7958,6 +9066,7 @@
 
     const hiddenAllCellObserver =
         new MutationObserver(function (records) {
+            if (isNewXUi()) return;
             const match =
                 location.pathname.match(
                     /^\/([A-Za-z0-9_]{1,15})\/all\/?$/
@@ -8044,6 +9153,7 @@
     );
 
     function getAuthenticatedUsername() {
+        if (isNewXUi()) {const handle = modernXViewerHandle(); if (handle) return handle;}
         let userId = '';
 
         const cookieMatch =
@@ -8253,6 +9363,7 @@
     }
 
     function refreshOtherMentionsInAll() {
+        if (isNewXUi()) {refreshNativeAllReplies();return;}
         const hiddenCells =
             document.querySelectorAll(
                 '.' + hiddenOtherMentionClass
@@ -8388,7 +9499,7 @@
                     '[data-testid="User-Name"] a[href]'
                 )?.getAttribute('href')
                     ?.match(
-                        /^\/([A-Za-z0-9_]{1,15})\/?$/
+                        /^(?:https?:\/\/(?:x|twitter)\.com)?\/([A-Za-z0-9_]{1,15})\/?$/
                     )?.[1]
                     ?.toLowerCase() || '';
 
@@ -8466,7 +9577,7 @@
 
             const authorMatch =
                 authorLink.getAttribute('href')?.match(
-                    /^\/([A-Za-z0-9_]{1,15})\/?$/
+                    /^(?:https?:\/\/(?:x|twitter)\.com)?\/([A-Za-z0-9_]{1,15})\/?$/
                 );
 
             if (
@@ -8493,12 +9604,12 @@
                     : null;
 
             const replyContext =
-                tweetText.parentElement
+                article.querySelector('[data-x-reply-context]') || tweetText.parentElement
                     ?.previousElementSibling;
 
             const replyTargetLink =
                 replyContext?.querySelector(
-                    'a[href^="/"]'
+                    'a[href]'
                 ) || null;
 
             const targetLink =
@@ -8507,7 +9618,7 @@
 
             const targetMatch =
                 targetLink?.getAttribute('href')?.match(
-                    /^\/([A-Za-z0-9_]{1,15})\/?$/
+                    /^(?:https?:\/\/(?:x|twitter)\.com)?\/([A-Za-z0-9_]{1,15})\/?$/
                 );
 
             const mentionText =
@@ -9735,6 +10846,7 @@
     }
 
     function refreshUnfollowedMentionsInHome() {
+        if (isNewXUi()) {refreshNativeHomeReplies();return;}
         const hiddenCells =
             document.querySelectorAll(
                 '.' + hiddenHomeMentionClass
@@ -9936,7 +11048,7 @@
                     : null;
 
             const replyContext =
-                tweetText.parentElement
+                article.querySelector('[data-x-reply-context]') || tweetText.parentElement
                     ?.previousElementSibling;
 
             const replyTargetLink =
@@ -10227,6 +11339,7 @@
                 tryFindHistory();
             }
 
+            applyModernXStructure();
             applyNewXUiCompatibility();
             tryPatchFeatureSwitch();
 
@@ -10248,11 +11361,17 @@
 
             ensureShortcutButtons();
             ensureSettingsButton();
+            positionModernXControls();
             refreshFollowLookup();
+            refreshModernTimelineData();
             refreshOtherMentionsInAll();
+            refreshModernTimelineData();
+            refreshLiveLegacyGrid();
+            refreshUnifiedMedia();
             refreshUnfollowedMentionsInHome();
         },
         500
     );
 
+    initializeLiveAllTweaks();
 })();
