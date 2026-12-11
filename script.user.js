@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X - Default All + Legacy Media
 // @namespace    x-profile-media-control.pub
-// @version      4.0.1
+// @version      4.0.2
 // @author       bbb
 // @description  Default profile to All, restore legacy mixed Media, add Media/Likes shortcut buttons, SPA navigation
 // @match        https://x.com/*
@@ -640,9 +640,18 @@
         const viewer=modernXRecordField(root,['viewer_v2','viewer']);
         return key+':'+(typeof viewer==='string'?viewer:viewer?.__ref||viewer?.__id||'current');
     }
+    const unifiedMediaLastViewKey='x-unified-media-last-view-v1';
+    let unifiedMediaReloadView=(()=>{try {return performance.getEntriesByType('navigation')[0]?.type==='reload'?JSON.parse(sessionStorage.getItem(unifiedMediaLastViewKey)||'null'):null;}catch(_){return null;}})();
     function unifiedMediaIntent(username) {
         const intent=window.history.state?.__xUnifiedMedia;
-        return intent?.username?.toLowerCase()===username.toLowerCase() ? intent.mode : null;
+        if(intent?.username?.toLowerCase()===username.toLowerCase())return intent.mode;
+        const saved=unifiedMediaReloadView,current=unifiedMediaLocation();
+        if(saved?.username?.toLowerCase()===username.toLowerCase()&&current.pathname.toLowerCase()==='/'+username.toLowerCase()+'/media'&&saved.filter===(new URLSearchParams(current.search).get('filter')||''))return saved.mode;
+        return null;
+    }
+    function rememberUnifiedMediaView(state) {
+        try {sessionStorage.setItem(unifiedMediaLastViewKey,JSON.stringify({username:state.username,mode:state.mode,filter:new URLSearchParams(unifiedMediaLocation().search).get('filter')||''}));}catch(_){}
+        unifiedMediaReloadView=null;
     }
     function planUnifiedMediaNavigation(pathname,search) {
         const match=pathname.match(/^\/([a-z0-9_]{1,15})\/media\/?$/i);
@@ -869,6 +878,7 @@
         for (const [kind,data] of state.owners) if ((state.mode==='mixed' || state.mode==='photo' && kind==='media' || state.mode==='video' && kind==='video') && data.cursor && !data.done && !data.failed) unifiedMediaRequest(state,kind,true);
     }
     function unifiedMediaRender(state, root, source) {
+        rememberUnifiedMediaView(state);
         let panel=root.parentElement.querySelector(':scope > .x-unified-media-panel');
         if (!panel) {panel=document.createElement('div');panel.className='x-unified-media-panel';root.parentElement.insertBefore(panel,root);}
         root.setAttribute('data-x-unified-native','');root.parentElement.setAttribute('data-x-unified-host','');
@@ -960,7 +970,7 @@
         }
         if (!document.getElementById('x-unified-media-style')) {
             const style=document.createElement('style');style.id='x-unified-media-style';
-            style.textContent='html.x-unified-media-auto [role="menu"]{visibility:hidden!important}[data-x-unified-host]{position:relative}[data-x-unified-native]{display:none!important}.x-unified-media-panel{padding:4px 0;min-height:120px;text-align:center;color:var(--x-fg-secondary,#71767b)}.x-unified-media-tiles{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px}.x-unified-media-tiles>a{display:block;position:relative;aspect-ratio:1;overflow:hidden}.x-unified-media-tiles img{width:100%;height:100%;object-fit:cover}.x-unified-stack-badge{position:absolute;bottom:6px;right:6px;width:22px;height:22px;fill:#fff;filter:drop-shadow(0 1px 2px #000d) drop-shadow(0 0 1px #0009);pointer-events:none}.x-unified-video-label{position:absolute;left:6px;bottom:6px;background:#000a;color:#fff;border-radius:4px;padding:2px 5px;font:12px sans-serif}.x-unified-media-more{margin:14px auto;padding:7px 16px;border:1px solid currentColor;border-radius:20px;background:transparent;color:inherit;font:12px sans-serif;cursor:pointer}';
+            style.textContent='html.x-unified-media-auto [role="menu"]{visibility:hidden!important}[data-x-unified-host]{position:relative}[data-x-unified-native]{position:absolute!important;top:0!important;left:0!important;width:100%!important;height:100vh!important;overflow:hidden!important;visibility:hidden!important;pointer-events:none!important;contain:strict}.x-unified-media-panel{padding:4px 0;min-height:120px;text-align:center;color:var(--x-fg-secondary,#71767b)}.x-unified-media-tiles{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px}.x-unified-media-tiles>a{display:block;position:relative;aspect-ratio:1;overflow:hidden}.x-unified-media-tiles img{width:100%;height:100%;object-fit:cover}.x-unified-stack-badge{position:absolute;bottom:6px;right:6px;width:22px;height:22px;fill:#fff;filter:drop-shadow(0 1px 2px #000d) drop-shadow(0 0 1px #0009);pointer-events:none}.x-unified-video-label{position:absolute;left:6px;bottom:6px;background:#000a;color:#fff;border-radius:4px;padding:2px 5px;font:12px sans-serif}.x-unified-media-more{margin:14px auto;padding:7px 16px;border:1px solid currentColor;border-radius:20px;background:transparent;color:inherit;font:12px sans-serif;cursor:pointer}';
             (document.head || document.documentElement).appendChild(style);
         }
         const key=viewer.toLowerCase()+':'+username.toLowerCase();let state=unifiedMediaStates.get(key);
