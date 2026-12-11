@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X - Default All + Legacy Media
 // @namespace    x-profile-media-control.pub
-// @version      4.0.0
+// @version      4.0.1
 // @author       bbb
 // @description  Default profile to All, restore legacy mixed Media, add Media/Likes shortcut buttons, SPA navigation
 // @match        https://x.com/*
@@ -155,7 +155,7 @@
     }
 
     function cycleUnifiedMediaMode(username) {
-        const current=unifiedMediaLocation(),key=modernXViewerHandle().toLowerCase()+':'+username.toLowerCase();
+        const current=unifiedMediaLocation(),key=unifiedMediaViewerKey().toLowerCase()+':'+username.toLowerCase();
         const mode=/\/media\/?$/.test(current.pathname)?unifiedMediaStates.get(key)?.mode||unifiedMediaIntent(username)||new URLSearchParams(current.search).get('filter')||'mixed':'mixed';
         const modes=isEnabled(userSettings.hideLiveStreams)?['photo','video']:['photo','video','live'];
         return modes[(modes.indexOf(mode)+1)%modes.length];
@@ -631,6 +631,15 @@
         return location;
     }
     function unifiedMediaLocation() {return modernXBackgroundLocation();}
+    const unifiedMediaSessions=new WeakMap();let unifiedMediaSessionSequence=0;
+    function unifiedMediaViewerKey() {
+        const handle=modernXViewerHandle();if(handle)return handle;
+        const source=modernXSource();if(!source)return '';
+        let key=unifiedMediaSessions.get(source);if(!key){key='relay-session-'+(++unifiedMediaSessionSequence);unifiedMediaSessions.set(source,key);}
+        const root=source.get('client:root');
+        const viewer=modernXRecordField(root,['viewer_v2','viewer']);
+        return key+':'+(typeof viewer==='string'?viewer:viewer?.__ref||viewer?.__id||'current');
+    }
     function unifiedMediaIntent(username) {
         const intent=window.history.state?.__xUnifiedMedia;
         return intent?.username?.toLowerCase()===username.toLowerCase() ? intent.mode : null;
@@ -642,7 +651,7 @@
         if(mode==='photo'){unifiedMediaChoice=null;query.set('filter','photo');return {search:'?'+query.toString(),state:null};}
         if(mode!=='mixed'&&!(mode==='video'&&isEnabled(userSettings.videoTabGrid)))return {search,state:{__xUnifiedMedia:null}};
         query.set('filter','photo');
-        const username=match[1],viewer=modernXViewerHandle();
+        const username=match[1],viewer=unifiedMediaViewerKey();
         unifiedMediaChoice={key:viewer.toLowerCase()+':'+username.toLowerCase(),mode};
         return {search:'?'+query.toString(),state:{__xUnifiedMedia:{username,mode}}};
     }
@@ -665,7 +674,7 @@
         if(!openUnifiedMediaViewer(pathname))navigate(pathname);
     },true);
     const unifiedMediaCooldowns=(()=>{try{return GM_getValue('x-unified-media-cooldowns-v1',{})||{};}catch(_){return {};}})();
-    function unifiedMediaCooldownKey(state,kind) {return modernXViewerHandle().toLowerCase()+':'+state.username.toLowerCase()+':'+kind;}
+    function unifiedMediaCooldownKey(state,kind) {return unifiedMediaViewerKey().toLowerCase()+':'+state.username.toLowerCase()+':'+kind;}
     function failUnifiedMediaRequest(state,kind,data,error,request) {
         data.busy=false;data.failed=true;data.failedRequest=request;data.failures=(data.failures||0)+1;
         const rate=error?.status===429||error?.response?.status===429||/429|rate.?limit|too many requests/i.test(String(error?.message||error));
@@ -691,11 +700,11 @@
         if (!document.getElementById('x-unified-opening-style')) {
             const style=document.createElement('style');style.id='x-unified-opening-style';style.textContent='html.x-unified-media-opening main [data-cpft-timeline]{visibility:hidden!important}html.x-unified-media-opening main [role="tablist"] [role="tab"]:last-child .pe-2{position:relative;visibility:hidden!important}html.x-unified-media-opening main [role="tablist"] [role="tab"]:last-child .pe-2:after{content:var(--x-unified-opening-label);position:absolute;inset:0;display:flex;align-items:center;white-space:nowrap;visibility:visible;font:inherit}';(document.head || document.documentElement).appendChild(style);
         }
-        const openingKey=modernXViewerHandle().toLowerCase()+':'+pathname.split('/')[1].toLowerCase();
+        const openingKey=unifiedMediaViewerKey().toLowerCase()+':'+pathname.split('/')[1].toLowerCase();
         const filter=unifiedMediaChoice?.key===openingKey?unifiedMediaChoice.mode:new URLSearchParams(search).get('filter'),label=filter==='photo' ? userSettings.language==='J' ? '画像' : '사진' : filter==='video' ? userSettings.language==='J' ? '動画' : '동영상' : userSettings.language==='J' ? 'メディア' : userSettings.language==='K' ? '미디어' : 'Media';
         document.documentElement.style.setProperty('--x-unified-opening-label',JSON.stringify(label));document.documentElement.classList.add('x-unified-media-opening');
         clearTimeout(unifiedMediaOpeningTimer);unifiedMediaOpeningTimer=setTimeout(endUnifiedMediaOpening,15000);
-        const viewer=modernXViewerHandle(),username=pathname.split('/')[1];
+        const viewer=unifiedMediaViewerKey(),username=pathname.split('/')[1];
         if (viewer && modernXSource() && unifiedMediaTemplate?.viewer===viewer.toLowerCase()) {
             const key=viewer.toLowerCase()+':'+username.toLowerCase();let state=unifiedMediaStates.get(key);
             if (!state) {state={username,mode:filter || 'mixed',route:'',owners:new Map(),allowed:new Set()};unifiedMediaStates.set(key,state);}
@@ -706,7 +715,7 @@
     let unifiedMediaMigration=null;
     function rememberUnifiedMediaTemplate() {
         if (!isNewXUi()) return;
-        const viewer=modernXViewerHandle(),root=document.querySelector('main [data-cpft-timeline]');if (!viewer || !root) return;
+        const viewer=unifiedMediaViewerKey(),root=document.querySelector('main [data-cpft-timeline]');if (!viewer || !root) return;
         const items=modernXProps(root,props=>Array.isArray(props.items) ? props.items : null,25) || [];
         const owner=items.find(item=>item.__fragmentOwner?.node?.params)?.__fragmentOwner;
         if (owner && /^User/.test(owner.node.params.name) && owner.variables?.screenName) unifiedMediaTemplate={viewer:viewer.toLowerCase(),owner};
@@ -814,7 +823,7 @@
     }
     function primeUnifiedMediaSources(state, owner) {
         if (!owner?.node?.params || !owner.variables) return;
-        for (const [kind,name,id] of [['media','UserPhotoTimeline','ODA9p-tqVht2uMkc9KK47A'],['video','UserVideoTimeline','WIJix2SUP1UzDbU1cE5M0w']]) {
+        for (const [kind,name,id] of [['media','UserPhotoTimeline','8fWo3H2pJot75JeGY2eV4A'],['video','UserVideoTimeline','zhC60nNt1F0GPYrKbCsvKg']]) {
             if (state.owners.has(kind)) continue;
             const native=owner.node.params.name===name;
             const node=native ? owner.node : {...owner.node,params:{...owner.node.params,id,name,operationKind:'query',text:null}};
@@ -933,7 +942,7 @@
     }
 
     function refreshUnifiedMedia() {
-        const username=unifiedMediaProfile(),viewer=modernXViewerHandle();
+        const username=unifiedMediaProfile(),viewer=unifiedMediaViewerKey();
         if(username&&viewer&&isNewXUi()&&/^\/[^/]+\/media\/?$/.test(unifiedMediaLocation().pathname)&&!new URLSearchParams(unifiedMediaLocation().search).has('filter')){
             const key=viewer.toLowerCase()+':'+username.toLowerCase();if(unifiedMediaMigration!==key){const plan=planUnifiedMediaNavigation(unifiedMediaLocation().pathname,unifiedMediaLocation().search);if(modernXRouterNavigate(unifiedMediaLocation().pathname,plan.search,plan.state,true)){unifiedMediaMigration=key;beginUnifiedMediaOpening(unifiedMediaLocation().pathname,plan.search);}}
         }
@@ -946,7 +955,7 @@
             for (const host of document.querySelectorAll('[data-x-unified-host]')) host.removeAttribute('data-x-unified-host');
             for (const panel of document.querySelectorAll('.x-unified-media-panel')) panel.remove();
             document.documentElement.classList.remove('x-unified-media-auto');
-            if (!username || !viewer || !isNewXUi()) return;
+            if (!username || !viewer || !isNewXUi()) {endUnifiedMediaOpening();return;}
             rememberUnifiedMediaTemplate();
         }
         if (!document.getElementById('x-unified-media-style')) {
@@ -1003,7 +1012,7 @@
     document.addEventListener('click',event=>{
         const link=event.target?.closest?.('a[href]');if (link) {try {if (!/^\/[^/]+\/media\/?$/.test(new URL(link.getAttribute('href'),location.href).pathname)) endUnifiedMediaOpening();} catch (_) {}}
         const item=event.target?.closest?.('[role="menuitemradio"]');if (!item || item.classList.contains('x-unified-media-choice')) return;
-        const username=unifiedMediaProfile(),viewer=modernXViewerHandle(),tab=unifiedMediaModeTab();if (!username || !viewer || item.closest('[role="menu"]')?.getAttribute('aria-labelledby')!==tab?.id) return;
+        const username=unifiedMediaProfile(),viewer=unifiedMediaViewerKey(),tab=unifiedMediaModeTab();if (!username || !viewer || item.closest('[role="menu"]')?.getAttribute('aria-labelledby')!==tab?.id) return;
         const key=viewer.toLowerCase()+':'+username.toLowerCase(),state=unifiedMediaStates.get(key);if (state?.opening) return;
         const text=item.textContent.trim(),mode=/^(?:動画|Videos?|동영상)$/i.test(text) ? 'video' : /^(?:画像|写真|Photos?|Images?|사진|이미지)$/i.test(text) ? 'photo' : 'live';
         if(mode==='video'&&isEnabled(userSettings.videoTabGrid)){event.preventDefault();event.stopImmediatePropagation();item.closest('[role="menu"]')?.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));navigate('/'+username+'/media','?filter=video');return;}
