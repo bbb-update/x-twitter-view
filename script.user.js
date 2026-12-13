@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X - Default All + Legacy Media
 // @namespace    x-profile-media-control.pub
-// @version      4.0.2
+// @version      4.0.4
 // @author       bbb
 // @description  Default profile to All, restore legacy mixed Media, add Media/Likes shortcut buttons, SPA navigation
 // @match        https://x.com/*
@@ -128,7 +128,7 @@
             if (viewer) {
                 loadFollowingCache(viewer);indexNativeHomeRelationships();
                 for (const root of document.querySelectorAll('[data-cpft-timeline^="urt:home:"]')) for (const row of root.querySelectorAll('ul > li[data-index]')) {
-                    const tweets=[...row.querySelectorAll('article[data-testid="tweet"]')].filter(node=>!node.querySelector('article')).map(nativeProfileTweetInfo).filter(Boolean);
+                    const tweets=[...row.querySelectorAll('article')].filter(node=>!node.closest('[data-slot="embedded-tweet-frame"]')).map(nativeProfileTweetInfo).filter(Boolean);
                     let hide=false,external='';
                     for (let index=0;index<tweets.length;index++) {
                         const tweet=tweets[index],previous=tweets[index-1];if (tweet.repost) continue;
@@ -207,8 +207,8 @@
         const id=cell.getAttribute('data-href')?.match(/\/status\/(\d+)/)?.[1];if (!id) return null;
         const avatar=[...article.querySelectorAll('img[alt^="@"]')].find(node=>!node.closest('[data-slot="embedded-tweet-frame"]'));
         const author=(avatar?.getAttribute('alt') || '').replace(/^@/,'').toLowerCase();
-        const context=article.querySelector('[data-x-reply-context]');
-        const text=article.querySelector('[data-testid="tweetText"]');
+        const context=[...article.querySelectorAll('[data-x-reply-context], [id$="-reply"]')].find(node=>!node.closest('[data-slot="embedded-tweet-frame"]'));
+        const text=[...article.querySelectorAll('[data-testid="tweetText"], div[lang]')].find(node=>!node.closest('[data-slot="embedded-tweet-frame"]'));
         let target='';
         try {const targets=[...context?.querySelectorAll('a[href]') || []].map(link=>new URL(link.getAttribute('href'),location.origin).pathname.match(/^\/([a-z0-9_]{1,15})\/?$/i)?.[1]?.toLowerCase()).filter(Boolean);target=targets.find(name=>name!==author) || targets[0] || '';} catch (_) {}
         if (!target) target=replyTargets.get(id) || text?.textContent.trim().match(/^@([a-z0-9_]{1,15})(?:\s|$)/i)?.[1]?.toLowerCase() || '';
@@ -224,14 +224,14 @@
             const viewer=modernXViewerHandle().toLowerCase();
             for (const root of document.querySelectorAll('[data-cpft-timeline^="urt:profile-all:"]')) {
                 for (const row of root.querySelectorAll('ul > li[data-index]')) {
-                    const tweets=[...row.querySelectorAll('article[data-testid="tweet"]')].filter(node=>!node.querySelector('article')).map(nativeProfileTweetInfo).filter(Boolean);
+                    const tweets=[...row.querySelectorAll('article')].filter(node=>!node.closest('[data-slot="embedded-tweet-frame"]')).map(nativeProfileTweetInfo).filter(Boolean);
                     for (let i=1;i<tweets.length;i++) {
                         const tweet=tweets[i],previous=tweets[i-1];
                         if (!tweet.repost) {tweet.reply=true;if (!tweet.target && previous.author && previous.author!==tweet.author) tweet.target=previous.author;}
                     }
                     const outgoing=tweets.find(tweet=>tweet.author===profile && !tweet.repost && tweet.target && tweet.target!==profile && tweet.target!==viewer);
                     let hideOutgoing=Boolean(outgoing);
-                    if (outgoing && !isEnabled(userSettings.hideFollowedMentionsInAll)) hideOutgoing=followingByUsername.get(outgoing.target)===false;
+                    if (outgoing && profile===viewer && !isEnabled(userSettings.hideFollowedMentionsInAll)) hideOutgoing=followingByUsername.get(outgoing.target)===false;
                     if (hideOutgoing) {for (const child of row.children) desired.add(child);continue;}
                     const incoming=tweets.filter(tweet=>!tweet.repost && tweet.author && tweet.author!==profile && tweet.reply);
                     if (tweets.length && incoming.length===tweets.length) for (const child of row.children) desired.add(child);
