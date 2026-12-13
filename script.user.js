@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X - Default All + Legacy Media
 // @namespace    x-profile-media-control.pub
-// @version      4.0.6
+// @version      4.0.7
 // @author       bbb
 // @description  Default profile to All, restore legacy mixed Media, add Media/Likes shortcut buttons, SPA navigation
 // @match        https://x.com/*
@@ -294,16 +294,20 @@
                 '[data-x-picture-grid="3"] > :first-child{grid-row:span 2!important}' +
                 '[data-x-picture-grid="5"] > :nth-child(n+3),[data-x-picture-grid="many"] > *{grid-column:span 2!important}' +
                 '[data-x-picture-grid="many"] > :nth-child(n+7){display:none!important}' +
-                '[data-x-picture-grid] a,[data-x-picture-grid] [style*="aspect-ratio"]{display:block;width:100%!important;height:100%!important;aspect-ratio:auto!important}' +
-                '[data-x-picture-grid] img{width:100%!important;height:100%!important;object-fit:cover!important}' +
+                '[data-x-picture-grid] a[href*="/photo/"],[data-x-picture-grid] [style*="aspect-ratio"]{display:block;width:100%!important;height:100%!important;aspect-ratio:auto!important}' +
+                '[data-x-picture-grid] img,[data-x-picture-grid] video{width:100%!important;height:100%!important;object-fit:cover!important}' +
                 '.x-picture-more{position:absolute!important;inset:0!important;display:flex!important;align-items:center;justify-content:center;background:#0008;color:#fff;font-size:24px;font-weight:700;pointer-events:none;z-index:2}';
             (document.head || document.documentElement).appendChild(style);
         }
         const wanted=new Set();
         if (enabled) for (const carousel of document.querySelectorAll('main article [class~="group/slides"], main article [class~="group/carousel"]')) {
             const grid=carousel.querySelector('.overflow-x-auto, [data-scroll-fade]'),count=grid?.children.length || 0;
-            if (count<2 || count>100 || grid.querySelector('video')) continue;
-            if ([...grid.children].some(node=>!node.matches('a[href*="/photo/"]') && !node.querySelector('a[href*="/photo/"]'))) continue;
+            if (count<2 || count>100) continue;
+            const photoLink = 'a[href*="/photo/"]';
+            const videoPlayer = 'video, [data-press-control] .aspect-video';
+            if ([...grid.children].some(node =>
+                !node.matches(photoLink) && !node.querySelector(photoLink + ', ' + videoPlayer)
+            )) continue;
             const wrap=grid.parentElement,layer=carousel.parentElement,frame=layer?.parentElement;
             if (wrap?.parentElement!==carousel || !frame?.style.paddingBottom) continue;
             wanted.add(grid);
