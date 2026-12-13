@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X - Default All + Legacy Media
 // @namespace    x-profile-media-control.pub
-// @version      4.0.4
+// @version      4.0.6
 // @author       bbb
 // @description  Default profile to All, restore legacy mixed Media, add Media/Likes shortcut buttons, SPA navigation
 // @match        https://x.com/*
@@ -108,6 +108,26 @@
         return null;
     }
 
+    function nativeReplyRootMatches(cell, prefix, name='') {
+        const root=cell.closest('[data-cpft-timeline]');
+        return Boolean(root && (name ? root.getAttribute('data-cpft-timeline').toLowerCase()===prefix+name : root.getAttribute('data-cpft-timeline').toLowerCase().startsWith(prefix)));
+    }
+    function nativeReplyMutationRelevant(record) {
+        const target=record.target.nodeType===1 ? record.target : record.target.parentElement;
+        if (target?.closest('.x-unified-media-panel,.x-tweet-direct-buttons,.x-native-hidden-reply-marker,[data-x-twemoji-mirror]')) return false;
+        if (record.type==='childList' && [...record.addedNodes].some(node=>node.nodeType===1&&node.matches('[role="menu"]'))) return true;
+        if (!target?.closest('main')) return false;
+        if (record.type==='characterData') return Boolean(target.closest('article'));
+        if (record.type==='attributes') {
+            if (record.attributeName!=='class') return Boolean(target.closest('[data-navigation-stop],li[data-index],[data-cpft-timeline]'));
+            if (!target.matches('[data-navigation-stop],article,[data-cpft-timeline]')) return false;
+            const oldClasses=new Set((record.oldValue||'').split(/\s+/));
+            if (['x-native-all-reply-hidden','x-native-home-reply-hidden'].some(name=>oldClasses.has(name)&&!target.classList.contains(name))) return true;
+            const nativeClasses=value=>(value||'').split(/\s+/).filter(name=>name&&!name.startsWith('x-')).sort().join(' ');
+            return nativeClasses(record.oldValue)!==nativeClasses(target.getAttribute('class'));
+        }
+        return [...record.addedNodes,...record.removedNodes].some(node=>node.nodeType===3 ? Boolean(node.textContent.trim()) : node.nodeType===1&&!node.matches('style,.x-tweet-direct-buttons,.x-quote-count-after-retweet,.x-reaction-tab-count,.x-compact-message-symbol,.x-unified-media-panel,.x-native-hidden-reply-marker'));
+    }
     const nativeHomeHidden=new Set();
     let nativeHomeFollowSource=null,nativeHomeFollowAt=0;
     function indexNativeHomeRelationships() {
@@ -148,10 +168,10 @@
                 }
             }
         }
-        for (const cell of nativeHomeHidden) if (!desired.has(cell) || !cell.isConnected) {cell.classList.remove('x-native-home-reply-hidden');nativeHomeHidden.delete(cell);}
+        for (const cell of nativeHomeHidden) if (!cell.isConnected || !desired.has(cell) && (active || !isEnabled(userSettings.hideUnfollowedMentionsInHome) || !nativeReplyRootMatches(cell,'urt:home:'))) {cell.classList.remove('x-native-home-reply-hidden');nativeHomeHidden.delete(cell);}
         for (const cell of desired) {if (!cell.classList.contains('x-native-home-reply-hidden')) cell.classList.add('x-native-home-reply-hidden');nativeHomeHidden.add(cell);}
         if (!document.getElementById('x-native-home-reply-style')) {const style=document.createElement('style');style.id='x-native-home-reply-style';style.textContent='.x-native-home-reply-hidden{display:none!important}';(document.head || document.documentElement).appendChild(style);}
-        for (const root of document.querySelectorAll('[data-cpft-timeline^="urt:home:"]')) for (const list of root.querySelectorAll(':scope > ul')) updateNativeRowSizes(list,'.x-native-home-reply-hidden');
+        for (const root of document.querySelectorAll('[data-cpft-timeline^="urt:home:"]')) for (const list of root.querySelectorAll(':scope > ul')) scheduleNativeReplyRowSizes(list,'.x-native-home-reply-hidden');
     }
 
     function cycleUnifiedMediaMode(username) {
@@ -223,6 +243,7 @@
         if (active) {
             const viewer=modernXViewerHandle().toLowerCase();
             for (const root of document.querySelectorAll('[data-cpft-timeline^="urt:profile-all:"]')) {
+                if (root.getAttribute('data-cpft-timeline').toLowerCase()!=='urt:profile-all:'+profile) continue;
                 for (const row of root.querySelectorAll('ul > li[data-index]')) {
                     const tweets=[...row.querySelectorAll('article')].filter(node=>!node.closest('[data-slot="embedded-tweet-frame"]')).map(nativeProfileTweetInfo).filter(Boolean);
                     for (let i=1;i<tweets.length;i++) {
@@ -245,7 +266,7 @@
                 }
             }
         }
-        for (const cell of modernAllHidden) if (!desired.has(cell)) {cell.classList.remove('x-native-all-reply-hidden');modernAllHidden.delete(cell);}
+        for (const cell of modernAllHidden) if (!cell.isConnected || !desired.has(cell) && (!isEnabled(userSettings.hideOtherMentionsInAll) || nativeReplyRootMatches(cell,'urt:profile-all:',profile) || !nativeReplyRootMatches(cell,'urt:profile-all:'))) {cell.classList.remove('x-native-all-reply-hidden');modernAllHidden.delete(cell);}
         for (const cell of desired) {if (!cell.classList.contains('x-native-all-reply-hidden')) cell.classList.add('x-native-all-reply-hidden');modernAllHidden.add(cell);}
         for (const [cell,marker] of nativeAllMarkers) if (!marked.has(cell) || !cell.isConnected) {marker.remove();nativeAllMarkers.delete(cell);}
         for (const [cell,id] of marked) {
@@ -256,7 +277,7 @@
             const css='position:absolute;left:'+(image.left-rect.left+image.width/2-8)+'px;top:'+(image.bottom-rect.top+1)+'px;z-index:3;width:16px;height:16px;display:flex;align-items:center;justify-content:center;pointer-events:none;background:var(--x-bg-primary,#000);color:'+accent;
             if (marker.dataset.geometry!==css) {marker.style.cssText=css;marker.dataset.geometry=css;}marker.dataset.tweetId=id;
         }
-        for (const root of document.querySelectorAll('[data-cpft-timeline^="urt:profile-all:"]')) for (const list of root.querySelectorAll('ul')) updateNativeRowSizes(list,'.x-native-all-reply-hidden');
+        for (const root of document.querySelectorAll('[data-cpft-timeline^="urt:profile-all:"]')) for (const list of root.querySelectorAll('ul')) scheduleNativeReplyRowSizes(list,'.x-native-all-reply-hidden');
     }
     function refreshLiveLegacyGrid() {
         const enabled=isNewXUi() && isEnabled(userSettings.revertMediaCarousel);
@@ -300,14 +321,47 @@
             grid.querySelectorAll('.x-picture-more').forEach(node=>node.remove());
         }
     }
-    let liveAllPending=false;
+    function nativeRouteIsPending() {
+        const state=modernRelayRuntime?.router?.state;
+        return state?.status==='pending' || state?.isLoading===true;
+    }
+    let liveAllPending=false,liveAllFrame=0;
+    const pendingNativeReplyLayouts=new Map();
+    let nativeReplyLayoutFrame=0;
+    function scheduleNativeReplyRowSizes(list,selector) {
+        if (!list?.isConnected) return;
+        pendingNativeReplyLayouts.set(list,selector);
+        if (nativeReplyLayoutFrame) return;
+        nativeReplyLayoutFrame=requestAnimationFrame(()=>{
+            nativeReplyLayoutFrame=0;
+            const jobs=[...pendingNativeReplyLayouts];pendingNativeReplyLayouts.clear();
+            if (nativeRouteIsPending()) return;
+            const path=modernXBackgroundLocation().pathname.toLowerCase();
+            for (const [target,filter] of jobs) {
+                if (!target.isConnected) continue;
+                const timeline=target.closest('[data-cpft-timeline]')?.getAttribute('data-cpft-timeline').toLowerCase() || '';
+                const profile=path.match(/^\/([a-z0-9_]{1,15})\/all\/?$/)?.[1];
+                if (timeline.startsWith('urt:profile-all:') && timeline!=='urt:profile-all:'+profile) continue;
+                if (timeline.startsWith('urt:home:') && !/^\/home\/?$/.test(path)) continue;
+                updateNativeRowSizes(target,filter);
+            }
+        });
+    }
+    function runLiveAllFrame() {
+        liveAllFrame=0;
+        if (!isNewXUi() || nativeRouteIsPending()) return;
+        applyModernXStructure();refreshModernTimelineData();
+        refreshNativeAllReplies();refreshNativeHomeReplies();
+        refreshLiveLegacyGrid();refreshUnifiedMedia();
+        ensureShortcutButtons();ensureSettingsButton();positionModernXControls();
+    }
     function runLiveAllTweaks() {
         liveAllPending=false;
         if (!isNewXUi()) return;
-        applyModernXStructure();ensureNativeRowStyle();
-        refreshModernTimelineData();refreshNativeAllReplies();refreshNativeHomeReplies();refreshLiveLegacyGrid();refreshUnifiedMedia();
-        ensureShortcutButtons();ensureSettingsButton();positionModernXControls();
-        for (const root of document.querySelectorAll('[data-cpft-timeline^="urt:profile-all:"]')) if (!root.hasAttribute('data-x-all-filter-ready')) requestAnimationFrame(()=>root.setAttribute('data-x-all-filter-ready',''));
+        discoverModernTimelines();ensureNativeRowStyle();
+        refreshNativeAllReplies();refreshNativeHomeReplies();
+        if (!liveAllFrame) liveAllFrame=requestAnimationFrame(runLiveAllFrame);
+        for (const root of document.querySelectorAll('[data-cpft-timeline^="urt:profile-all:"]')) if (!root.hasAttribute('data-x-all-filter-ready')) root.setAttribute('data-x-all-filter-ready','');
     }
     function initializeLiveAllTweaks() {
         if (/^\/[^/]+\/media\/?$/.test(location.pathname)) beginUnifiedMediaOpening(location.pathname,location.search);
@@ -316,11 +370,10 @@
         (document.head || document.documentElement).appendChild(style);
         if (isEnabled(userSettings.hideOtherMentionsInAll)) document.documentElement.classList.add('x-native-all-bootstrap');
         const observer=new MutationObserver(records=>{
-            const relevant=records.some(record=>(record.type==='childList' && [...record.addedNodes].some(node=>node.nodeType===1 && node.matches('[role="menu"]'))) || (record.target?.closest?.('main') && !record.target.closest?.('.x-unified-media-panel') &&
-                (record.type==='attributes' ? record.target.matches('[data-navigation-stop], article, [data-cpft-timeline]') : [...record.addedNodes,...record.removedNodes].some(node=>node.nodeType===1 && !node.matches('style, .x-tweet-direct-buttons, .x-quote-count-after-retweet, .x-reaction-tab-count, .x-compact-message-symbol, .x-unified-media-panel')))));
+            const relevant=records.some(nativeReplyMutationRelevant);
             if (relevant && !liveAllPending) {liveAllPending=true;queueMicrotask(runLiveAllTweaks);}
         });
-        observer.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:['class']});
+        observer.observe(document.documentElement,{childList:true,subtree:true,characterData:true,attributes:true,attributeOldValue:true,attributeFilter:['class','data-href','href','data-index','data-cpft-timeline']});
         queueMicrotask(runLiveAllTweaks);
     }
 
@@ -505,71 +558,6 @@
         if (!source) return null;
         return source.get(btoa('Tweet:'+statusId)) || source.get('Tweet:'+statusId) || source.get(String(statusId)) || null;
     }
-    function modernXStats(statusId) {
-        const record=modernXTweetRecord(statusId);
-        if (!record) return null;
-        const queue=[record],seen=new Set(),result={};
-        for (let i=0;i<queue.length && i<14;i++) {
-            const item=queue[i];if (!item || seen.has(item)) continue;seen.add(item);
-            for (const [key,names] of Object.entries({quotes:['quote_count','quoteCount','quotes'],reposts:['retweet_count','retweetCount','repost_count','repostCount'],likes:['favorite_count','favoriteCount','like_count','likeCount']})) {
-                const value=modernXRecordField(item,names);
-                if (typeof value==='number' && Number.isFinite(value)) result[key]=value;
-            }
-            for (const name of ['legacy','counts','engagement','engagements','public_metrics','metrics','stats']) {
-                const child=modernXRecord(modernXRecordField(item,[name]));if (child) queue.push(child);
-            }
-        }
-        return Object.keys(result).length ? result : null;
-    }
-    function compactModernRows(list, hiddenSelector, active = true) {
-        if (!list) return;
-        const key = '__xModernCompactRows';
-        let state = list[key];
-        const rows = [...list.children].filter(row => row.matches('li[data-index]'));
-        if (!rows.length) return;
-        if (!document.getElementById('x-modern-zero-row-style')) {
-            const style=document.createElement('style');style.id='x-modern-zero-row-style';
-            style.textContent='[data-x-modern-zero-row]{height:1px!important;min-height:1px!important;max-height:1px!important;overflow:hidden!important}';
-            (document.head || document.documentElement).appendChild(style);
-        }
-        if (!state) state = list[key] = {hidden: new Map(), original: new Map(), baseHeight: list.style.height, appliedHeight: '', scope: location.pathname};
-        if (state.scope !== location.pathname) {state.hidden.clear();state.scope=location.pathname;}
-        const nativeChanged=Boolean(state.appliedHeight && list.style.height!==state.appliedHeight);
-        if (list.style.height !== state.appliedHeight) state.baseHeight = list.style.height;
-        const info = rows.map(row => ({row, index: Number(row.dataset.index), offset: Number(row.style.transform.match(/translateY\(([-\d.]+)px\)/)?.[1] || 0)})).sort((a,b) => a.index-b.index);
-        for (let i=0;i<info.length;i++) {
-            const item=info[i], next=info[i+1];
-            const cells=[...item.row.querySelectorAll('[data-testid="cellInnerDiv"], [data-testid="UserCell"]')].filter(cell=>!cell.parentElement?.closest('[data-testid="cellInnerDiv"], [data-testid="UserCell"]'));
-            const hidden=active && (item.row.matches(hiddenSelector) || (cells.length ? cells.every(cell=>cell.matches(hiddenSelector)) : Boolean(item.row.querySelector(hiddenSelector))));
-            if (!hidden) {item.row.removeAttribute('data-x-modern-zero-row');state.hidden.delete(item.index);continue;}
-            const previous=state.hidden.get(item.index);
-            let height=next && next.index===item.index+1 ? Math.max(0,next.offset-item.offset) : item.row.getBoundingClientRect().height;
-            if (!(next && next.index===item.index+1) && !nativeChanged && previous?.nativeHeight>1) height=previous.nativeHeight;
-            if (!(height>0) && !(next && next.index===item.index+1)) height=item.row.__xModernMeasuredHeight || 0;
-            state.hidden.set(item.index,{height:Math.max(0,height-1),nativeHeight:height,offset:item.offset});
-            item.row.setAttribute('data-x-modern-zero-row','');
-        }
-        if (!active) state.hidden.clear();
-        for (const item of info) {
-            const row=item.row;
-            if (!state.original.has(row)) state.original.set(row,{value:row.style.getPropertyValue('translate'),priority:row.style.getPropertyPriority('translate')});
-            const delta=[...state.hidden].reduce((sum,[index,value]) => sum+(index<item.index ? value.height : 0),0);
-            if (delta>0) {
-                const value='0px '+(-delta)+'px';
-                if (row.style.getPropertyValue('translate')!==value) row.style.setProperty('translate',value,'important');
-            } else {
-                const old=state.original.get(row);
-                if (old.value) row.style.setProperty('translate',old.value,old.priority);
-                else if (row.style.getPropertyValue('translate')) row.style.removeProperty('translate');
-            }
-        }
-        const total=[...state.hidden.values()].reduce((sum,item)=>sum+item.height,0);
-        const base=Number.parseFloat(state.baseHeight);
-        const height=Number.isFinite(base) && total>0 ? Math.max(0,base-total)+'px' : state.baseHeight;
-        if (list.style.height!==height) list.style.height=height;
-        state.appliedHeight=height;
-        for (const row of state.original.keys()) if (!row.isConnected) state.original.delete(row);
-    }
     function modernXNumericId(value) {
         const raw=String(value || '');
         if (/^\d{15,}$/.test(raw)) return raw;
@@ -599,28 +587,6 @@
 
     }
 
-    function refreshModernMediaLayout() {
-        const active=isNewXUi() && isEnabled(userSettings.revertMediaCarousel);
-        let style=document.getElementById('x-modern-legacy-media-style');
-        if (!style) {
-            style=document.createElement('style');style.id='x-modern-legacy-media-style';
-            style.textContent='[data-x-legacy-slides] > :not(:first-child){display:none!important}' +
-                '[data-x-legacy-media-grid]{display:grid!important;grid-template-columns:repeat(2,minmax(0,1fr))!important;grid-template-rows:repeat(2,minmax(0,1fr))!important;gap:2px!important;overflow:hidden!important;padding:0!important;scroll-snap-type:none!important;height:100%!important;margin:0!important}' +
-                '[data-x-legacy-media-grid] > *{min-width:0!important;min-height:0!important;width:100%!important;height:100%!important;aspect-ratio:auto!important;scroll-snap-align:none!important}' +
-                '[data-x-legacy-media-grid="2"]{grid-template-rows:minmax(0,1fr)!important}' +
-                '[data-x-legacy-media-grid="3"] > :first-child{grid-row:span 2!important}' +
-                '[data-x-legacy-media-grid] img{width:100%!important;height:100%!important;object-fit:cover!important}';
-            (document.head || document.documentElement).appendChild(style);
-        }
-        for (const grid of document.querySelectorAll('[data-x-legacy-media-grid]')) if (!active) {grid.removeAttribute('data-x-legacy-media-grid');grid.closest('[data-x-legacy-slides]')?.removeAttribute('data-x-legacy-slides');}
-        if (!active) return;
-        for (const root of document.querySelectorAll('main article [class~="group/slides"]')) {
-            const grid=root.querySelector('[data-scroll-fade]');
-            const count=grid?.children.length || 0;
-            if (count<2 || count>4 || !grid.querySelector('a[href*="/photo/"]')) continue;
-            root.setAttribute('data-x-legacy-slides','');grid.setAttribute('data-x-legacy-media-grid',String(count));
-        }
-    }
     function modernXBackgroundLocation() {
         const router=typeof resolveModernXRouter==='function'?resolveModernXRouter():null;
         const current=[router?.state?.location,router?.latestLocation].find(value=>value?.search?.['@modal']&&typeof value.pathname==='string');
@@ -7357,64 +7323,6 @@
         return true;
     }
 
-    function rememberLongOwnConversationProfile(
-        instructions,
-        profileUsername
-    ) {
-        if (!profileUsername) {
-            return;
-        }
-
-        for (const instruction of instructions) {
-            if (!Array.isArray(instruction?.entries)) {
-                continue;
-            }
-
-            for (const entry of instruction.entries) {
-                const allTweetIds =
-                    entry?.content
-                        ?.metadata
-                        ?.conversationMetadata
-                        ?.allTweetIds;
-
-                if (
-                    !Array.isArray(allTweetIds) ||
-                    allTweetIds.length < 6
-                ) {
-                    continue;
-                }
-
-                const rootTweetId =
-                    String(allTweetIds[0] || '');
-
-                const ownsRoot =
-                    getTimelineEntryItemContents(entry)
-                        .some(itemContent => {
-                            const tweet =
-                                getTimelineItemTweet(itemContent);
-
-                            const tweetId = String(
-                                tweet?.rest_id ||
-                                tweet?.legacy?.id_str ||
-                                ''
-                            );
-
-                            return (
-                                tweetId === rootTweetId &&
-                                getTimelineTweetUsername(tweet) ===
-                                    profileUsername
-                            );
-                        });
-
-                if (ownsRoot) {
-                    responseOnlyMentionFilterProfiles.add(
-                        profileUsername
-                    );
-                    return;
-                }
-            }
-        }
-    }
 
     function rememberOwnLongConversationEntries(instructions, profileUsername) {
         return reconcileOwnConversationEntries(instructions, profileUsername);
@@ -8573,56 +8481,6 @@
         return null;
     }
 
-    function invokeReactCtrlShift(link) {
-        const found =
-            findReactClickHandler(link);
-
-        if (!found) {
-            return false;
-        }
-
-        const fakeEvent = {
-            type: 'click',
-
-            target: link,
-            currentTarget:
-                found.element,
-
-            ctrlKey: true,
-            shiftKey: true,
-            metaKey: false,
-            altKey: false,
-
-            button: 0,
-            buttons: 1,
-
-            defaultPrevented: false,
-
-            preventDefault() {
-                this.defaultPrevented = true;
-            },
-
-            stopPropagation() {},
-            stopImmediatePropagation() {},
-            persist() {},
-
-            nativeEvent: {
-                ctrlKey: true,
-                shiftKey: true,
-                metaKey: false,
-                altKey: false,
-                button: 0
-            }
-        };
-
-        try {
-            found.handler(fakeEvent);
-            return true;
-
-        } catch (e) {
-            return false;
-        }
-    }
 
     // ============================================================
     // Link click handling
@@ -9046,40 +8904,6 @@
             ?.match(/\/status\/(\d+)/)?.[1] || '';
     }
 
-    function refreshRememberedAllCell(
-        cell,
-        rememberedTweetIds,
-        pinnedTweetIds
-    ) {
-        const currentTweetId =
-            getAllCellTweetId(cell);
-
-        if (!currentTweetId) {
-            return;
-        }
-
-        const shouldHide =
-            !pinnedTweetIds.has(currentTweetId) &&
-            rememberedTweetIds.has(currentTweetId);
-
-        cell.classList.toggle(
-            hiddenOtherMentionClass,
-            Boolean(shouldHide)
-        );
-
-        const marker =
-            cell.querySelector(
-                '.' + hiddenReplyMarkerClass
-            );
-
-        if (
-            marker &&
-            marker.dataset.tweetId !==
-                currentTweetId
-        ) {
-            marker.remove();
-        }
-    }
 
     let pendingAllMentionRefresh = false;
 
@@ -11358,6 +11182,8 @@
                 tryFindHistory();
             }
 
+            if (isNewXUi() && nativeRouteIsPending()) return;
+
             applyModernXStructure();
             applyNewXUiCompatibility();
             tryPatchFeatureSwitch();
@@ -11384,7 +11210,6 @@
             refreshFollowLookup();
             refreshModernTimelineData();
             refreshOtherMentionsInAll();
-            refreshModernTimelineData();
             refreshLiveLegacyGrid();
             refreshUnifiedMedia();
             refreshUnfollowedMentionsInHome();
