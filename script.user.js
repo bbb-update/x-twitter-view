@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X - Default All + Legacy Media
 // @namespace    x-profile-media-control.pub
-// @version      4.0.7
+// @version      4.1.0
 // @author       bbb
 // @description  Default profile to All, restore legacy mixed Media, add Media/Likes shortcut buttons, SPA navigation
 // @match        https://x.com/*
@@ -108,15 +108,19 @@
         return null;
     }
 
+    function nativeProfileAllTimelineMatches(timeline, profile) {
+        return Boolean(profile && (timeline === 'urt:profile-all:' + profile || timeline === 'urt:profile-all:' + profile + '.popular'));
+    }
     function nativeReplyRootMatches(cell, prefix, name='') {
         const root=cell.closest('[data-cpft-timeline]');
-        return Boolean(root && (name ? root.getAttribute('data-cpft-timeline').toLowerCase()===prefix+name : root.getAttribute('data-cpft-timeline').toLowerCase().startsWith(prefix)));
+        return Boolean(root && (name ? (prefix === 'urt:profile-all:' ? nativeProfileAllTimelineMatches(root.getAttribute('data-cpft-timeline').toLowerCase(), name) : root.getAttribute('data-cpft-timeline').toLowerCase()===prefix+name) : root.getAttribute('data-cpft-timeline').toLowerCase().startsWith(prefix)));
     }
     function nativeReplyMutationRelevant(record) {
         const target=record.target.nodeType===1 ? record.target : record.target.parentElement;
-        if (target?.closest('.x-unified-media-panel,.x-tweet-direct-buttons,.x-native-hidden-reply-marker,[data-x-twemoji-mirror]')) return false;
+        if (target?.closest('.x-unified-media-panel,.x-tweet-direct-buttons,.x-native-hidden-reply-marker,[data-x-native-all-thread-line],[data-x-native-short-reply],[data-x-twemoji-mirror]')) return false;
         if (record.type==='childList' && [...record.addedNodes].some(node=>node.nodeType===1&&node.matches('[role="menu"]'))) return true;
-        if (!target?.closest('main')) return false;
+        if (!target?.closest('main')) return record.type === 'childList' &&
+            [...record.addedNodes].some(node => node.nodeType === 1 && (node.matches('main') || node.querySelector('main')));
         if (record.type==='characterData') return Boolean(target.closest('article'));
         if (record.type==='attributes') {
             if (record.attributeName!=='class') return Boolean(target.closest('[data-navigation-stop],li[data-index],[data-cpft-timeline]'));
@@ -126,7 +130,7 @@
             const nativeClasses=value=>(value||'').split(/\s+/).filter(name=>name&&!name.startsWith('x-')).sort().join(' ');
             return nativeClasses(record.oldValue)!==nativeClasses(target.getAttribute('class'));
         }
-        return [...record.addedNodes,...record.removedNodes].some(node=>node.nodeType===3 ? Boolean(node.textContent.trim()) : node.nodeType===1&&!node.matches('style,.x-tweet-direct-buttons,.x-quote-count-after-retweet,.x-reaction-tab-count,.x-compact-message-symbol,.x-unified-media-panel,.x-native-hidden-reply-marker'));
+        return [...record.addedNodes,...record.removedNodes].some(node=>node.nodeType===3 ? Boolean(node.textContent.trim()) : node.nodeType===1&&!node.matches('style,.x-tweet-direct-buttons,.x-quote-count-after-retweet,.x-reaction-tab-count,.x-compact-message-symbol,.x-unified-media-panel,.x-native-hidden-reply-marker,[data-x-native-all-thread-line],[data-x-native-short-reply]'));
     }
     const nativeHomeHidden=new Set();
     let nativeHomeFollowSource=null,nativeHomeFollowAt=0;
@@ -221,53 +225,319 @@
 
     const modernAllHidden = new Set();
     const nativeAllMarkers = new Map();
+    const nativeAllThreadLines = new Map();
     function nativeProfileTweetInfo(article) {
         const cell=article.closest('[data-navigation-stop][data-href]');
         if (!cell || article.closest('[data-slot="embedded-tweet-frame"]')) return null;
-        const id=cell.getAttribute('data-href')?.match(/\/status\/(\d+)/)?.[1];if (!id) return null;
+        const href = cell.getAttribute('data-href') || '';
+        const id = href.match(/\/status\/(\d+)/)?.[1];if (!id) return null;
+        const handle = href.match(/(?:^|\/)([a-z0-9_]{1,15})\/status\/\d+/i)?.[1];
         const avatar=[...article.querySelectorAll('img[alt^="@"]')].find(node=>!node.closest('[data-slot="embedded-tweet-frame"]'));
-        const author=(avatar?.getAttribute('alt') || '').replace(/^@/,'').toLowerCase();
+        const author=(handle || avatar?.getAttribute('alt') || '').replace(/^@/,'').toLowerCase();
         const context=[...article.querySelectorAll('[data-x-reply-context], [id$="-reply"]')].find(node=>!node.closest('[data-slot="embedded-tweet-frame"]'));
         const text=[...article.querySelectorAll('[data-testid="tweetText"], div[lang]')].find(node=>!node.closest('[data-slot="embedded-tweet-frame"]'));
         let target='';
         try {const targets=[...context?.querySelectorAll('a[href]') || []].map(link=>new URL(link.getAttribute('href'),location.origin).pathname.match(/^\/([a-z0-9_]{1,15})\/?$/i)?.[1]?.toLowerCase()).filter(Boolean);target=targets.find(name=>name!==author) || targets[0] || '';} catch (_) {}
-        if (!target) target=replyTargets.get(id) || text?.textContent.trim().match(/^@([a-z0-9_]{1,15})(?:\s|$)/i)?.[1]?.toLowerCase() || '';
+        target=replyTargets.get(id) || target || text?.textContent.trim().match(/^@([a-z0-9_]{1,15})(?:\s|$)/i)?.[1]?.toLowerCase() || '';
         const repost=Boolean(cell.querySelector('[data-testid="socialContext"] svg[data-icon^="icon-repost"]'));
         return {id,cell,author,target,repost,reply:Boolean(context || replyParentIds.has(id))};
     }
-    function refreshNativeAllReplies() {
+    const nativeShortReplies = new Map();
+    const nativeShortReplyCards = new Map();
+    let nativeShortReplyRequest = null;
+    const nativeShortReplyParams = {"id":"SOkWoi8eL9IQW0dw1Z0Pjg","name":"TweetDetail","operationKind":"query","text":null,"metadata":{}};
+    const nativeShortReplyVariables = {"cursor":null,"rankingMode":null,"referrer":null,"withFocalTweet":true,"__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider":true,"__relay_internal__pv__replydownvoteenabledrelayprovider":false,"__relay_internal__pv__xclientsfeaturestweetcomponentspostctapostctafetchenabledrelayprovider":false,"__relay_internal__pv__xclientsfeaturestweetcomponentsgrokanalyzepostrelayprovider":true,"__relay_internal__pv__xclientsfeaturestranslationgroktranslatedpostenabledrelayprovider":true,"__relay_internal__pv__xclientsfeaturestranslationnoteautotranslationenabledrelayprovider":true,"__relay_internal__pv__composerv2enabledrelayprovider":false,"__relay_internal__pv__xclientsfeaturestweetliveeventpostcontextliveeventpostcontextenabledrelayprovider":true,"__relay_internal__pv__xclientsfeaturestweetsportspostcontextenabledrelayprovider":false,"__relay_internal__pv__timelineuserbioautotranslationrelayprovider":true};
+
+
+    function nativeThreadParent(read, tweet) {
+        const link = read(tweet?.reply_to_results);
+        const parent = read(link?.result) || link;
+        return String(parent?.rest_id || read(parent?.tweet)?.rest_id || read(tweet?.legacy)?.in_reply_to_status_id_str || '');
+    }
+
+    function nativeThreadAuthor(read, tweet) {
+        const core = read(tweet?.core);
+        const results = read(core?.user_results);
+        const author = read(results?.result);
+        return String(author?.rest_id || read(tweet?.legacy)?.user_id_str || '');
+    }
+
+    function nativeThreadBody(read, tweet) {
+        const details = read(tweet?.details);
+        const legacy = read(tweet?.legacy);
+        const queue = [details, read(details?.text), read(details?.full_text), read(details?.text_with_entities)];
+        for (let index = 0; index < queue.length && index < 24; index++) {
+            const item = queue[index];
+            if (typeof item === 'string' && item.trim()) return item;
+            if (!item || typeof item !== 'object') continue;
+            for (const key of ['text','full_text','fullText','text_with_entities','content','plain_text','raw_text']) {
+                if (item[key] != null) queue.push(read(item[key]));
+            }
+        }
+        return legacy?.full_text || '';
+    }
+
+    function confirmNativeThreadReply(read, record, rootId, authorId) {
+        if (!record || nativeThreadParent(read, record) !== rootId ||
+            nativeThreadAuthor(read, record) !== authorId) return null;
+        const text = nativeThreadBody(read, record);
+        return text ? {id:String(record.rest_id), text} : null;
+    }
+
+    function recoverNativeThreadReply(root, tweets, hidden, source, requestAllowed) {
+        const read = value => value?.__ref ? source.get(value.__ref) : value;
+        const authorId = nativeThreadAuthor(read, modernXTweetRecord(root.id));
+        if (!authorId) return null;
+        const mounted = new Set(tweets.map(tweet => tweet.id));
+        const missing = new Set();
+        for (const tweet of hidden) {
+            if (tweet.author === root.author) continue;
+            const parent = nativeThreadParent(read, modernXTweetRecord(tweet.id));
+            if (/^\d+$/.test(parent) && !mounted.has(parent)) missing.add(parent);
+        }
+        if (missing.size !== 1) return null;
+        const id = missing.values().next().value;
+        const key = unifiedMediaViewerKey() + ':' + root.id + ':' + id;
+        const cached = confirmNativeThreadReply(read, modernXTweetRecord(id), root.id, authorId) || nativeShortReplies.get(key)?.reply;
+        if (cached) return cached;
+        if (!requestAllowed || nativeShortReplyRequest || nativeShortReplies.has(key)) return null;
+        const network = modernRelayRuntime?.environment?.getNetwork?.();
+        if (typeof network?.execute !== 'function') return null;
+        if (nativeShortReplies.size >= 64) nativeShortReplies.delete(nativeShortReplies.keys().next().value);
+        const attempt = {reply:null};
+        nativeShortReplies.set(key, attempt);nativeShortReplyRequest = attempt;
+        let subscription;
+        const finish = () => {
+            if (nativeShortReplyRequest !== attempt) return;
+            clearTimeout(timer);nativeShortReplyRequest = null;
+            queueMicrotask(() => refreshNativeAllReplies(false));
+        };
+        const timer = setTimeout(() => {subscription?.unsubscribe?.();finish();}, 4000);
+        queueMicrotask(() => {
+            if (nativeShortReplyRequest !== attempt) return;
+            try {
+                subscription = network.execute(nativeShortReplyParams, {...nativeShortReplyVariables, focalTweetId:root.id}, {force:true}).subscribe({
+                    next(payload) {
+                        const queue = [payload?.data];
+                        for (let i = 0; i < queue.length && i < 8000; i++) {
+                            const item = queue[i];
+                            if (!item || typeof item !== 'object') continue;
+                            if (item.__typename === 'Tweet' && String(item.rest_id) === id) {
+                                attempt.reply = confirmNativeThreadReply(value=>value, item, root.id, authorId);
+                                if (attempt.reply) break;
+                            }
+                            for (const [name, value] of Object.entries(item)) {
+                                if (value && typeof value === 'object' && !/^(?:quoted_status|retweeted_status|reply_to_results)/.test(name)) queue.push(value);
+                            }
+                        }
+                    }, error:finish, complete:finish
+                });
+            } catch (_) {finish();}
+        });
+        return attempt.reply;
+    }
+
+    function updateNativeShortReplyCard(cell, reply, profile, showMarker) {
+        let card = nativeShortReplyCards.get(cell);
+        if (!card || card.dataset.replyId !== reply.id) {
+            card?.remove();
+            card = document.createElement('div');
+            card.dataset.xNativeShortReply = '';
+            card.dataset.replyId = reply.id;
+            card.style.cssText = 'display:flex;gap:10px;margin-top:12px;padding-top:10px;border-top:1px solid var(--x-border-divider,#333);white-space:pre-wrap;overflow-wrap:anywhere';
+            const avatar = cell.querySelector('img[alt^="@"]');
+            const gutter = document.createElement('div');
+            gutter.style.cssText = 'width:40px;flex:none;text-align:center';
+            if (avatar?.src) {
+                const icon = document.createElement('img');
+                icon.src = avatar.src;icon.alt = '';icon.style.cssText = 'width:36px;height:36px;border-radius:50%;display:block;margin:auto';
+                gutter.appendChild(icon);
+            }
+            const marker = document.createElement('span');
+            marker.className = 'x-hidden-reply-marker';
+            marker.textContent = '▾';marker.setAttribute('aria-hidden','true');gutter.appendChild(marker);
+            const link = document.createElement('a');
+            link.href = '/' + profile + '/status/' + reply.id;link.textContent = reply.text;
+            link.style.cssText = 'color:inherit;text-decoration:none;min-width:0';
+            link.addEventListener('click', event => event.stopPropagation());
+            card.append(gutter,link);cell.appendChild(card);nativeShortReplyCards.set(cell,card);
+        }
+        const marker = card.querySelector('.x-hidden-reply-marker');
+        marker.hidden = !showMarker;
+        marker.style.color = getAccentColor();
+    }
+
+
+    function nativeAllProfile() {
+        return (location.pathname.match(/^\/([a-z0-9_]{1,15})\/all\/?$/i) ||
+            modernXBackgroundLocation().pathname.match(/^\/([a-z0-9_]{1,15})\/all\/?$/i))?.[1]?.toLowerCase();
+    }
+
+    function nativeProfileReplyTarget(tweet, profile, viewer, getThreadPost) {
+        const visited = new Set();
+        for (let current = tweet; current && !visited.has(current.id) && visited.size < 20;) {
+            visited.add(current.id);
+            const parent = current.parentId ? getThreadPost(current.parentId) : null;
+            const target = parent?.author || current.target;
+            if (target && target !== profile && target !== viewer) return target;
+            if (!parent || parent.author !== profile) break;
+            current = parent;
+        }
+        return '';
+    }
+
+    function updateNativeThreadLine(cell, childImage) {
+        const avatar = cell.querySelector('img[alt^="@"]');
+        if (!avatar || !childImage) return false;
+        const head = avatar.getBoundingClientRect(), tail = childImage.getBoundingClientRect();
+        const box = cell.getBoundingClientRect();
+        const center = head.left + head.width / 2;
+        if (!head.width || !tail.width || tail.top <= head.bottom || Math.abs(center - (tail.left + tail.width / 2)) > 8) return false;
+        let top = head.bottom;
+        const gutter = avatar.closest('[data-post-avatar]')?.parentElement;
+        if (gutter) for (const segment of gutter.querySelectorAll('div,span')) {
+            const rect = segment.getBoundingClientRect();
+            if (rect.width < 1 || rect.width > 4 || rect.height < 8 ||
+                Math.abs(rect.left + rect.width / 2 - center) > 3 || rect.top > head.bottom + 8) continue;
+            top = Math.max(top, rect.bottom);
+        }
+        if (tail.top - top <= 2) return false;
+        let line = nativeAllThreadLines.get(cell);
+        if (!line) {
+            line = document.createElement('span');
+            line.dataset.xNativeAllThreadLine = '';
+            line.setAttribute('aria-hidden','true');
+            cell.appendChild(line);nativeAllThreadLines.set(cell,line);
+        }
+        const css = 'position:absolute;pointer-events:none;z-index:1;width:2px;background:var(--x-border-divider,#333);left:' +
+            (center-box.left-1) + 'px;top:' + (top-box.top) + 'px;height:' + (tail.top-top) + 'px';
+        if (line.dataset.geometry !== css) {line.style.cssText=css;line.dataset.geometry=css;}
+        return true;
+    }
+
+    function refreshNativeAllReplies(requestAllowed = true) {
         if (!isNewXUi()) return;
-        const profile=modernXBackgroundLocation().pathname.match(/^\/([a-z0-9_]{1,15})\/all\/?$/i)?.[1]?.toLowerCase();
+        const profile = nativeAllProfile();
         const active=Boolean(profile && isEnabled(userSettings.hideOtherMentionsInAll));
-        const desired=new Set(),marked=new Map();
+        const desired=new Set(),marked=new Map(),restored=new Set(),lines=new Set(),ready=[];
         if (active) {
             const viewer=modernXViewerHandle().toLowerCase();
+            const source = modernXSource();
             for (const root of document.querySelectorAll('[data-cpft-timeline^="urt:profile-all:"]')) {
-                if (root.getAttribute('data-cpft-timeline').toLowerCase()!=='urt:profile-all:'+profile) continue;
-                for (const row of root.querySelectorAll('ul > li[data-index]')) {
-                    const tweets=[...row.querySelectorAll('article')].filter(node=>!node.closest('[data-slot="embedded-tweet-frame"]')).map(nativeProfileTweetInfo).filter(Boolean);
-                    for (let i=1;i<tweets.length;i++) {
-                        const tweet=tweets[i],previous=tweets[i-1];
-                        if (!tweet.repost) {tweet.reply=true;if (!tweet.target && previous.author && previous.author!==tweet.author) tweet.target=previous.author;}
+                if (!nativeProfileAllTimelineMatches(root.getAttribute('data-cpft-timeline').toLowerCase(), profile)) continue;
+                ready.push(root);
+                const byId = new Map();
+                const read = value => value?.__ref ? source?.get(value.__ref) : value;
+                const recipientOf = record => {
+                    const users = read(record?.reply_to_user_results);
+                    const recipient = read(users?.result) || read(users?.user) || users;
+                    return String(read(recipient?.core)?.screen_name || read(recipient?.legacy)?.screen_name || recipient?.screen_name || '').toLowerCase();
+                };
+                const rows = Array.from(root.querySelectorAll('ul > li[data-index]'), row => {
+                    const tweets = Array.from(row.querySelectorAll('article'), nativeProfileTweetInfo).filter(Boolean);
+                    for (const tweet of tweets) {
+                        const record = source && modernXTweetRecord(tweet.id);
+                        tweet.parentId = nativeThreadParent(read, record) || replyParentIds.get(tweet.id);
+                        tweet.target = recipientOf(record) || tweet.target;
+                        if (tweet.parentId) tweet.reply = true;
+                        byId.set(tweet.id, tweet);
                     }
-                    const outgoing=tweets.find(tweet=>tweet.author===profile && !tweet.repost && tweet.target && tweet.target!==profile && tweet.target!==viewer);
-                    let hideOutgoing=Boolean(outgoing);
-                    if (outgoing && profile===viewer && !isEnabled(userSettings.hideFollowedMentionsInAll)) hideOutgoing=followingByUsername.get(outgoing.target)===false;
-                    if (hideOutgoing) {for (const child of row.children) desired.add(child);continue;}
-                    const incoming=tweets.filter(tweet=>!tweet.repost && tweet.author && tweet.author!==profile && tweet.reply);
-                    if (tweets.length && incoming.length===tweets.length) for (const child of row.children) desired.add(child);
-                    else {
-                        for (const tweet of incoming) desired.add(tweet.cell);
-                        if (incoming.length && isEnabled(userSettings.showHiddenReplyMarker)) {
-                            const visible=tweets.find(tweet=>!incoming.includes(tweet));
-                            if (visible) marked.set(visible.cell,visible.id);
+                    for (let i = 1; i < tweets.length; i++) {
+                        const tweet = tweets[i], previous = tweets[i - 1];
+                        if (!tweet.repost) {
+                            tweet.reply = true;
+                            if (!tweet.parentId && !tweet.target && previous.author && previous.author !== tweet.author) tweet.target = previous.author;
                         }
                     }
+                    return {row, tweets};
+                });
+                const getThreadPost = id => {
+                    if (byId.has(id)) return byId.get(id);
+                    const record = source && modernXTweetRecord(id);
+                    const author = record ? unifiedMediaAuthor(source, record) : '';
+                    const target = recipientOf(record) || replyTargets.get(id) || '';
+                    const item = author || target ? {id, author, target, parentId:nativeThreadParent(read, record) || replyParentIds.get(id)} : null;
+                    byId.set(id,item);
+                    return item;
+                };
+                const hiddenPosts = new Set();
+                const fallbackMarkers = new Map();
+                for (const {row, tweets} of rows) {
+                    const hidden = new Set();
+                    let outgoingHidden = false;
+                    for (const tweet of tweets) {
+                        if (tweet.repost || !tweet.author) continue;
+                        if (tweet.author !== profile) {
+                            if (tweet.reply) hidden.add(tweet);
+                            continue;
+                        }
+                        const target = nativeProfileReplyTarget(tweet, profile, viewer, getThreadPost);
+                        if (!target) continue;
+                        if (profile === viewer && !isEnabled(userSettings.hideFollowedMentionsInAll) &&
+                            followingByUsername.get(target) !== false) continue;
+                        hidden.add(tweet);
+                        outgoingHidden = true;
+                    }
+                    if (outgoingHidden && !tweets.some(tweet => !hidden.has(tweet) && (tweet.author === profile || tweet.repost))) {
+                        for (const tweet of tweets) if (tweet.author && tweet.author !== profile && !tweet.repost) hidden.add(tweet);
+                    }
+                    for (const tweet of hidden) hiddenPosts.add(tweet);
+                    if (tweets.length && hidden.size === tweets.length) {
+                        for (const child of row.children) desired.add(child);
+                        continue;
+                    }
+                    for (const tweet of hidden) desired.add(tweet.cell);
+                    const rootPost = tweets[0];
+                    if (source && outgoingHidden && rootPost?.author === profile && !rootPost.repost && !hidden.has(rootPost)) {
+                        const reply = recoverNativeThreadReply(rootPost, tweets, hidden, source, requestAllowed);
+                        if (reply) {
+                            updateNativeShortReplyCard(rootPost.cell, reply, profile, isEnabled(userSettings.showHiddenReplyMarker));
+                            restored.add(rootPost.cell);
+                            const childImage = nativeShortReplyCards.get(rootPost.cell)?.querySelector('img');
+                            if (updateNativeThreadLine(rootPost.cell, childImage)) lines.add(rootPost.cell);
+                        }
+                    }
+                    if (!hidden.size || !isEnabled(userSettings.showHiddenReplyMarker)) continue;
+                    const firstVisible = tweets.find(tweet => !hidden.has(tweet));
+                    let previousVisible = null;
+                    for (const tweet of tweets) {
+                        if (!hidden.has(tweet)) {
+                            previousVisible = tweet;
+                            continue;
+                        }
+                        const anchor = previousVisible || firstVisible;
+                        if (anchor) fallbackMarkers.set(tweet, anchor);
+                    }
+                }
+                if (isEnabled(userSettings.showHiddenReplyMarker)) for (const tweet of hiddenPosts) {
+                    let anchor = null;
+                    const visited = new Set([tweet.id]);
+                    for (let parentId = tweet.parentId; parentId && !visited.has(parentId) && visited.size < 20;) {
+                        visited.add(parentId);
+                        const parent = getThreadPost(parentId);
+                        if (parent?.cell && parent.author === profile && !hiddenPosts.has(parent)) {anchor = parent;break;}
+                        parentId = parent?.parentId;
+                    }
+                    anchor ||= fallbackMarkers.get(tweet);
+                    if (anchor && !restored.has(anchor.cell)) marked.set(anchor.cell, anchor.id);
+                }
+                const visible = rows.flatMap(({tweets})=>tweets).filter(tweet=>!hiddenPosts.has(tweet));
+                for (let i = 1; i < visible.length; i++) {
+                    const parent = visible[i-1], child = visible[i];
+                    if (child.parentId === parent.id && child.author === profile && parent.author === profile &&
+                        !parent.repost && !child.repost && !restored.has(parent.cell) &&
+                        updateNativeThreadLine(parent.cell, child.cell.querySelector('img[alt^="@"]'))) lines.add(parent.cell);
                 }
             }
         }
+        for (const [cell,line] of nativeAllThreadLines) if (!lines.has(cell) || !cell.isConnected) {line.remove();nativeAllThreadLines.delete(cell);}
         for (const cell of modernAllHidden) if (!cell.isConnected || !desired.has(cell) && (!isEnabled(userSettings.hideOtherMentionsInAll) || nativeReplyRootMatches(cell,'urt:profile-all:',profile) || !nativeReplyRootMatches(cell,'urt:profile-all:'))) {cell.classList.remove('x-native-all-reply-hidden');modernAllHidden.delete(cell);}
         for (const cell of desired) {if (!cell.classList.contains('x-native-all-reply-hidden')) cell.classList.add('x-native-all-reply-hidden');modernAllHidden.add(cell);}
+        for (const root of ready) if (!root.hasAttribute('data-x-all-filter-ready')) root.setAttribute('data-x-all-filter-ready','');
+        for (const [cell,card] of nativeShortReplyCards) if (!restored.has(cell) || !cell.isConnected) {
+            if (!active && isEnabled(userSettings.hideOtherMentionsInAll) && cell.isConnected && nativeReplyRootMatches(cell,'urt:profile-all:')) continue;
+            card.remove();nativeShortReplyCards.delete(cell);
+        }
         for (const [cell,marker] of nativeAllMarkers) if (!marked.has(cell) || !cell.isConnected) {marker.remove();nativeAllMarkers.delete(cell);}
         for (const [cell,id] of marked) {
             const avatar=[...cell.querySelectorAll('img[alt^="@"]')].find(node=>!node.closest('[data-slot="embedded-tweet-frame"]'));if (!avatar) continue;
@@ -345,7 +615,7 @@
                 if (!target.isConnected) continue;
                 const timeline=target.closest('[data-cpft-timeline]')?.getAttribute('data-cpft-timeline').toLowerCase() || '';
                 const profile=path.match(/^\/([a-z0-9_]{1,15})\/all\/?$/)?.[1];
-                if (timeline.startsWith('urt:profile-all:') && timeline!=='urt:profile-all:'+profile) continue;
+                if (timeline.startsWith('urt:profile-all:') && !nativeProfileAllTimelineMatches(timeline, profile)) continue;
                 if (timeline.startsWith('urt:home:') && !/^\/home\/?$/.test(path)) continue;
                 updateNativeRowSizes(target,filter);
             }
@@ -362,17 +632,22 @@
     function runLiveAllTweaks() {
         liveAllPending=false;
         if (!isNewXUi()) return;
-        discoverModernTimelines();ensureNativeRowStyle();
+        const profile = nativeAllProfile();
+        document.documentElement.classList.toggle('x-native-all-bootstrap', Boolean(profile && isEnabled(userSettings.hideOtherMentionsInAll)));
+        discoverModernTimelines(profile);ensureNativeRowStyle();
         refreshNativeAllReplies();refreshNativeHomeReplies();
         if (!liveAllFrame) liveAllFrame=requestAnimationFrame(runLiveAllFrame);
-        for (const root of document.querySelectorAll('[data-cpft-timeline^="urt:profile-all:"]')) if (!root.hasAttribute('data-x-all-filter-ready')) root.setAttribute('data-x-all-filter-ready','');
+    }
+    function publishAllProfilePreference() {
+        document.documentElement.toggleAttribute('data-x-default-all-profile-entry', isEnabled(userSettings.openProfileFromAll));
     }
     function initializeLiveAllTweaks() {
+        publishAllProfilePreference();
         if (/^\/[^/]+\/media\/?$/.test(location.pathname)) beginUnifiedMediaOpening(location.pathname,location.search);
         const style=document.createElement('style');style.id='x-native-all-bootstrap';
         style.textContent='html.x-native-all-bootstrap [data-cpft-timeline^="urt:profile-all:"]:not([data-x-all-filter-ready]){visibility:hidden}';
         (document.head || document.documentElement).appendChild(style);
-        if (isEnabled(userSettings.hideOtherMentionsInAll)) document.documentElement.classList.add('x-native-all-bootstrap');
+        if (isEnabled(userSettings.hideOtherMentionsInAll) && /^\/[^/]+\/all\/?$/.test(location.pathname)) document.documentElement.classList.add('x-native-all-bootstrap');
         const observer=new MutationObserver(records=>{
             const relevant=records.some(nativeReplyMutationRelevant);
             if (relevant && !liveAllPending) {liveAllPending=true;queueMicrotask(runLiveAllTweaks);}
@@ -381,11 +656,20 @@
         queueMicrotask(runLiveAllTweaks);
     }
 
-    function discoverModernTimelines() {
+    function discoverModernTimelines(profile) {
+        const unidentified = [];
         for (const root of document.querySelectorAll('main div[style*="overflow-anchor:"]')) {
             if (!root.querySelector(':scope > ul') || root.hasAttribute('data-cpft-timeline')) continue;
             const id=modernXProps(root,props=>typeof props.timelineId==='string' && props.timelineId.startsWith('urt:') ? props.timelineId : null,55);
             if (id) root.setAttribute('data-cpft-timeline',id);
+            else if (profile && root.querySelector(':scope > ul > li[data-index] [data-navigation-stop][data-href*="/status/"]')) unidentified.push(root);
+        }
+        if (profile && unidentified.length === 1 &&
+            !document.querySelector('main [data-cpft-timeline^="urt:profile-all:"]')) {
+            const avatar = modernXProfileHeader()?.querySelector('a[href$="/photo"]');
+            if ((avatar?.getAttribute('href') || '').toLowerCase().endsWith('/' + profile + '/photo')) {
+                unidentified[0].setAttribute('data-cpft-timeline', 'urt:profile-all:' + profile);
+            }
         }
     }
     function modernXRouterNavigate(pathname, search='',statePatch=null,replace=false) {
@@ -459,6 +743,7 @@
         for (const [row,old] of compactProfileRows) {
             for (const [name,value] of Object.entries(old)) if (value) row.style.setProperty(name,value);else row.style.removeProperty(name);
             row.removeAttribute('data-x-compact-profile-actions');
+            row.removeAttribute('data-x-compact-blocked-actions');
             for (const message of row.querySelectorAll('[data-x-compact-message]')) message.removeAttribute('data-x-compact-message');
             row.querySelectorAll('.x-compact-message-symbol').forEach(node=>node.remove());
         }
@@ -474,25 +759,34 @@
         if (!more || more.getBoundingClientRect().width===0) return;
         const scope=header.parentElement || header;
         const message=[...scope.querySelectorAll('button[aria-label]')].find(node=>!node.closest('article, [role="dialog"]') && !top.contains(node) && /^(?:メッセージ|메시지|Message)$/i.test(node.getAttribute('aria-label')));
-        if (!message) return;
-        let row=message.parentElement;
-        while (row && row!==scope && ![...row.querySelectorAll('button')].some(node=>node!==message && /フォロー|팔로|Follow/i.test((node.getAttribute('aria-label') || '')+' '+node.textContent))) row=row.parentElement;
+        const postTo=[...scope.querySelectorAll('button[data-slot="xds-button"]')].find(node=>
+            !node.closest('article, [role="dialog"]') && !top.contains(node) &&
+            /^@\s*(?:ポスト|게시물|게시|포스트|post|发帖|發文)$/i.test(node.textContent.trim()));
+        const blocked = !message && Boolean(postTo);
+        const first = message || postTo;
+        if (!first) return;
+        const companion = blocked ? /ブロック解除|ブロックを解除|차단 해제|unblock|解除封鎖|取消屏蔽/i : /フォロー|팔로|Follow/i;
+        let row=first.parentElement;
+        while (row && row!==scope && ![...row.querySelectorAll('button')].some(node=>node!==first && companion.test((node.getAttribute('aria-label') || '')+' '+node.textContent))) row=row.parentElement;
         if (!row || row===scope || row.contains(more)) return;
         if (!compactProfileRows.has(row)) compactProfileRows.set(row,Object.fromEntries(['position','display','flex-wrap','gap','padding','margin','width','height','z-index','left','top'].map(name=>[name,row.style.getPropertyValue(name)])));
-        row.setAttribute('data-x-compact-profile-actions','');message.setAttribute('data-x-compact-message','');
-        if (!message.querySelector('.x-compact-message-symbol')) {
+        row.setAttribute('data-x-compact-profile-actions','');
+        row.toggleAttribute('data-x-compact-blocked-actions', blocked);
+        message?.setAttribute('data-x-compact-message','');
+        if (message && !message.querySelector('.x-compact-message-symbol')) {
             const icon=document.createElementNS('http://www.w3.org/2000/svg','svg');icon.setAttribute('viewBox','0 0 24 24');icon.setAttribute('class','x-compact-message-symbol');icon.setAttribute('aria-hidden','true');
             const path=document.createElementNS('http://www.w3.org/2000/svg','path');path.setAttribute('d','M12 3a9 9 0 0 0-9 9c0 1.8.5 3.5 1.5 5L3 21l4.4-1.2A9 9 0 1 0 12 3Zm0 2a7 7 0 1 1-3.8 12.9l-.4-.2-1.7.5.6-1.5-.3-.4A7 7 0 0 1 12 5Z');icon.appendChild(path);message.appendChild(icon);
         }
         const target=more.getBoundingClientRect(),height=Math.min(34,target.height || 34);
-        const css={position:'absolute',display:'flex',flexWrap:'nowrap',gap:'5px',padding:'0px',margin:'0px',width:'118px',height:height+'px',zIndex:'25'};
+        const css={position:'absolute',display:'flex',flexWrap:'nowrap',gap:'5px',padding:'0px',margin:'0px',width:blocked?'146px':'118px',height:height+'px',zIndex:'25'};
         for (const [key,value] of Object.entries(css)) if (row.style[key]!==value) row.style[key]=value;
         const parent=(row.offsetParent || header).getBoundingClientRect();
-        const left=target.left-parent.left-125.5,topOffset=target.top-parent.top+(target.height-height)/2;
+        const left=target.left-parent.left-(blocked?153.5:125.5),topOffset=target.top-parent.top+(target.height-height)/2;
         for (const [key,value] of Object.entries({left:left+'px',top:topOffset+'px'})) if (row.style[key]!==value) row.style[key]=value;
         if (!document.getElementById('x-compact-profile-actions-style')) {
             const style=document.createElement('style');style.id='x-compact-profile-actions-style';
             style.textContent='[data-x-compact-profile-actions] > div:first-child{flex:0 0 32px!important;width:32px!important}' +
+                '[data-x-compact-profile-actions][data-x-compact-blocked-actions] > div:first-child{flex-basis:60px!important;width:60px!important}' +
                 '[data-x-compact-profile-actions] > div:not(:first-child){flex:0 0 81px!important;width:81px!important}' +
                 '[data-x-compact-profile-actions] button{height:32px!important;min-height:0!important;min-width:0!important;width:100%!important;padding:0 5px!important;font-size:11px!important}' +
                 '[data-x-compact-profile-actions] .inline-grid{width:81px!important;min-width:0!important;max-width:81px!important;grid-template-columns:minmax(0,1fr)!important}' +
@@ -577,7 +871,10 @@
             const record=modernXTweetRecord(statusId);
             const legacy=modernXRecord(modernXRecordField(record,['legacy'])) || record;
             const replyName=modernXRecordField(legacy,['in_reply_to_screen_name','inReplyToScreenName']);
-            const parentId=modernXRecordField(legacy,['in_reply_to_status_id_str','inReplyToStatusId']);
+            const replyResult=modernXRecord(modernXRecordField(record,['reply_to_results']));
+            const parent=modernXRecord(modernXRecordField(replyResult,['result'])) || replyResult;
+            const parentId=modernXRecordField(legacy,['in_reply_to_status_id_str','inReplyToStatusId']) ||
+                modernXRecordField(parent,['rest_id']);
             if (replyName) replyTargets.set(statusId,String(replyName).toLowerCase());
             if (parentId) replyParentIds.set(statusId,String(parentId));
             const repost=modernXProps(article,props=>props.repostId && props.repostedPostId ? {id:modernXNumericId(props.repostId),original:modernXNumericId(props.repostedPostId)} : null,40);
@@ -1643,6 +1940,7 @@
             )
         };
 
+        publishAllProfilePreference();
         GM_setValue(
             'openProfileFromAll',
             userSettings.openProfileFromAll
@@ -2842,115 +3140,6 @@
     // Find Edit Profile / Follow / Following button
     // ============================================================
 
-       function findProfileActionButton(
-        context
-    ) {
-
-        const {
-            tabList
-        } = context;
-
-        const tabRect =
-            tabList.getBoundingClientRect();
-
-        const candidates =
-            Array.from(
-                document.querySelectorAll(
-                    [
-                        '[data-testid="editProfileButton"]',
-                        '[data-testid$="-follow"]',
-                        '[data-testid$="-unfollow"]'
-                    ].join(',')
-                )
-            ).filter(
-                candidate => {
-
-                    const rect =
-                        candidate
-                            .getBoundingClientRect();
-
-                    //
-                    if (
-                        rect.width < 40 ||
-                        rect.height < 28
-                    ) {
-                        return false;
-                    }
-
-                    //
-                    if (
-                        rect.bottom <= 0
-                    ) {
-                        return false;
-                    }
-
-                    //
-                    if (
-                        rect.left <
-                            tabRect.left - 2 ||
-                        rect.right >
-                            tabRect.right + 2
-                    ) {
-                        return false;
-                    }
-
-                    //
-                    if (
-                        rect.bottom >=
-                            tabRect.top
-                    ) {
-                        return false;
-                    }
-
-                    //
-                    const centerX =
-                        rect.left +
-                        rect.width / 2;
-
-                    if (
-                        centerX <
-                            tabRect.left +
-                            tabRect.width * 0.45
-                    ) {
-                        return false;
-                    }
-
-                    return true;
-                }
-            );
-
-        if (
-            candidates.length === 0
-        ) {
-            return null;
-        }
-
-        candidates.sort(
-            (a, b) => {
-
-                const aRect =
-                    a.getBoundingClientRect();
-
-                const bRect =
-                    b.getBoundingClientRect();
-
-                const aDistance =
-                    tabRect.top -
-                    aRect.bottom;
-
-                const bDistance =
-                    tabRect.top -
-                    bRect.bottom;
-
-                return (
-                    aDistance -
-                    bDistance
-                );
-            }
-        );
-
-        return candidates[0];
-    }
     // ============================================================
     // Settings menu text
     // ============================================================
@@ -5371,6 +5560,10 @@
 
     function isAllProfileTimelineRequest(url) {
         const text = String(url || '');
+        try {
+            const path = new URL(text, location.href).pathname;
+            if (!path.startsWith('/i/api/graphql/') || isNewXUi()) return false;
+        } catch (_) {return false;}
         return (
             text.includes('UserTweetsAndReplies') ||
             /\/UserTweets(?:\?|$)/.test(text)
@@ -8435,55 +8628,6 @@
     // React onClick handler
     // ============================================================
 
-    function findReactClickHandler(element) {
-        let node = element;
-
-        for (
-            let level = 0;
-            level < 6 &&
-            node &&
-            node !== document.body;
-            level++
-        ) {
-            const keys =
-                Object.keys(node);
-
-            for (const key of keys) {
-                if (
-                    key.indexOf(
-                        '__reactProps'
-                    ) !== 0
-                ) {
-                    continue;
-                }
-
-                try {
-                    const props =
-                        node[key];
-
-                    if (
-                        props &&
-                        typeof props.onClick ===
-                            'function'
-                    ) {
-                        return {
-                            handler:
-                                props.onClick,
-
-                            element:
-                                node
-                        };
-                    }
-
-                } catch (e) {}
-            }
-
-            node =
-                node.parentElement;
-        }
-
-        return null;
-    }
 
 
     // ============================================================
