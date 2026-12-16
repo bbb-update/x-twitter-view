@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X - Default All + Legacy Media
 // @namespace    x-profile-media-control.pub
-// @version      4.1.0
+// @version      4.1.1
 // @author       bbb
 // @description  Default profile to All, restore legacy mixed Media, add Media/Likes shortcut buttons, SPA navigation
 // @match        https://x.com/*
@@ -748,17 +748,87 @@
             row.querySelectorAll('.x-compact-message-symbol').forEach(node=>node.remove());
         }
         compactProfileRows.clear();
+        setInlineProfileActions(null);
+        setCompactEditProfile(null);
+    }
+    let inlineProfileActions = null;
+    function setInlineProfileActions(next) {
+        if (next && inlineProfileActions && next.every((node,index)=>node===inlineProfileActions[index])) return;
+        if (inlineProfileActions) for (const node of inlineProfileActions) {
+            node?.removeAttribute('data-x-profile-action-order');
+            node?.style.removeProperty('--x-profile-control-offset');
+        }
+        inlineProfileActions = next;
+        if (next) for (const [index,node] of next.entries()) node?.setAttribute('data-x-profile-action-order', String(index));
+    }
+    function compactInlineProfileActions() {
+        const more = document.querySelector('main [data-testid="primaryColumn"] button[data-testid="userActions"]');
+        const row = more?.parentElement;
+        if (!row || more.closest('article')) {setInlineProfileActions(null);return;}
+        const message = row.querySelector('[data-testid="sendDMFromProfile"]');
+        const follow = row.querySelector('button[data-testid$="-follow"],button[data-testid$="-unfollow"]');
+        if (!follow) {setInlineProfileActions(null);return;}
+        const direct = node => Array.from(row.children).find(child=>child===node || child.contains(node));
+        const messageSlot = direct(message), moreSlot = direct(more);
+        setInlineProfileActions([row, messageSlot, direct(follow), moreSlot, row.parentElement?.parentElement]);
+        const guide = follow.getBoundingClientRect();
+        if (!guide.height) return;
+        for (const [button, slot] of [[message,messageSlot],[more,moreSlot]]) {
+            if (!button || !slot) continue;
+            const box = button.getBoundingClientRect();
+            if (!box.height) continue;
+            const previous = Number.parseFloat(slot.style.getPropertyValue('--x-profile-control-offset')) || 0;
+            const wanted = previous + guide.top + guide.height / 2 - box.top - box.height / 2;
+            const offset = Math.max(-12, Math.min(12, Math.round(wanted * 10) / 10));
+            if (previous !== offset) slot.style.setProperty('--x-profile-control-offset', offset + 'px');
+        }
+    }
+    let compactEditProfile = null;
+    function setCompactEditProfile(button) {
+        if (compactEditProfile === button) return;
+        compactEditProfile?.removeAttribute('data-x-compact-edit-profile');
+        compactEditProfile = button;
+        button?.setAttribute('data-x-compact-edit-profile','');
+    }
+    function ensureInlineProfileActionStyles() {
+        if (document.getElementById('x-inline-profile-actions-style')) return;
+        const style = document.createElement('style');
+        style.id = 'x-inline-profile-actions-style';
+        style.textContent = '[data-x-profile-action-order="0"]{display:flex!important;flex-direction:row!important;align-items:center!important;gap:5px!important}' +
+            '[data-x-profile-action-order="1"]{order:1!important;margin:0!important}' +
+            '[data-x-profile-action-order="2"]{order:2!important;margin:0!important;width:81px!important;min-width:0!important}' +
+            '[data-x-profile-action-order="3"]{order:3!important;margin:0!important}' +
+            ':is([data-x-profile-action-order="1"],[data-x-profile-action-order="3"]){position:relative;top:var(--x-profile-control-offset,0px)}' +
+            '[data-x-profile-action-order="2"] > div{min-width:0!important;width:100%!important}' +
+            '[data-x-profile-action-order="0"] button[data-testid]{margin:0!important}' +
+            '[data-x-profile-action-order="2"] button{width:100%!important;min-width:0!important;min-height:32px!important;height:32px!important;padding-inline:5px!important}' +
+            '[data-x-profile-action-order="2"] button span{font-size:11px!important}' +
+            '[data-x-profile-action-order="4"] .x-custom-extras-settings-wrapper{right:43px!important;translate:0 5px}';
+        (document.head || document.documentElement).appendChild(style);
+    }
+    function ensureCompactEditStyle() {
+        if (document.getElementById('x-compact-edit-profile-style')) return;
+        const style = document.createElement('style');
+        style.id = 'x-compact-edit-profile-style';
+        style.textContent = '[data-x-compact-edit-profile]{display:inline-flex!important;align-items:center!important;justify-content:center!important;min-height:32px!important;height:32px!important;min-width:0!important;padding:0 10px!important;font-size:11px!important}' +
+            '[data-x-compact-edit-profile] span{font-size:11px!important}';
+        (document.head || document.documentElement).appendChild(style);
     }
     function compactModernProfileActions() {
         if (!isEnabled(userSettings.moveProfileActions)) {restoreCompactProfileActions();return;}
         for (const row of compactProfileRows.keys()) if (!row.isConnected) compactProfileRows.delete(row);
-        const header=modernXProfileHeader();if (!header) return;
+        ensureInlineProfileActionStyles();
+        ensureCompactEditStyle();
+        setCompactEditProfile(document.querySelector('main [data-testid="editProfileButton"], main a[href$="/settings/profile"]'));
+        const header=modernXProfileHeader();
+        if (!header) {compactInlineProfileActions();return;}
+        setInlineProfileActions(null);
         const avatar=header.querySelector('a[href$="/photo"]');
         const top=avatar?.parentElement;
         const more=top && [...top.querySelectorAll('button[aria-haspopup="menu"]')].find(node=>node.querySelector('use[href="#icon-more-dots-hor"], [data-icon="icon-more-dots-hor"]') || /もっと|more|더 보기/i.test(node.getAttribute('aria-label') || ''));
         if (!more || more.getBoundingClientRect().width===0) return;
         const scope=header.parentElement || header;
-        const message=[...scope.querySelectorAll('button[aria-label]')].find(node=>!node.closest('article, [role="dialog"]') && !top.contains(node) && /^(?:メッセージ|메시지|Message)$/i.test(node.getAttribute('aria-label')));
+        const message=[...scope.querySelectorAll('button[aria-label]')].find(node=>!node.closest('article, [role="dialog"]') && !top.contains(node) && /^(?:メッセージ|메시지|쪽지|Message)$/i.test(node.getAttribute('aria-label')));
         const postTo=[...scope.querySelectorAll('button[data-slot="xds-button"]')].find(node=>
             !node.closest('article, [role="dialog"]') && !top.contains(node) &&
             /^@\s*(?:ポスト|게시물|게시|포스트|post|发帖|發文)$/i.test(node.textContent.trim()));
@@ -1391,31 +1461,42 @@
         for (const [key, value] of Object.entries(values)) if (wrapper.style[key] !== value) wrapper.style[key] = value;
     }
 
+    function alignAllSettingsButton() {
+        const wrapper = document.querySelector('.x-profile-settings-wrapper');
+        const button = wrapper?.querySelector('.x-profile-settings-button');
+        const peer = document.querySelector('.x-custom-extras-settings-button');
+        if (!button || !peer) return false;
+        const target = peer.getBoundingClientRect(), current = button.getBoundingClientRect();
+        const top = Number.parseFloat(wrapper.style.top);
+        const right = Number.parseFloat(wrapper.style.right);
+        if (!target.height || !current.height || !Number.isFinite(top) || !Number.isFinite(right)) return false;
+        const vertical = target.top + target.height / 2 - current.top - current.height / 2;
+        const horizontal = current.left - target.right - 5;
+        if (Math.abs(vertical) >= 0.5) wrapper.style.top = (Math.round((top + vertical) * 10) / 10) + 'px';
+        if (Math.abs(horizontal) >= 0.5) wrapper.style.right = (Math.round((right + horizontal) * 10) / 10) + 'px';
+        return true;
+    }
+
     function positionModernXControls() {
         compactModernProfileActions();
         positionModernXShortcuts();
         const header = modernXProfileHeader();
         const action = modernXProfileAction(header);
-        if (!action) return;
-        const row = header.querySelector('a[href$="/photo"]')?.parentElement;
-        if (!row || !header.contains(row)) return;
+        const row = header?.querySelector('a[href$="/photo"]')?.parentElement;
+        if (!action || !row || !header.contains(row)) {alignAllSettingsButton();return;}
         if (row.style.paddingBottom !== '28px') row.style.paddingBottom = '28px';
-        for (const [selector, right, offset] of [
-            ['.x-custom-extras-settings-wrapper', 35, 7],
-            ['.x-profile-settings-wrapper', 8, 5],
-            ['#x-private-profile-anchor', 72, 7]
-        ]) {
+        const rect = action.getBoundingClientRect();
+        function positionControl(selector, right, offset) {
             const wrapper = document.querySelector(selector);
-            if (!wrapper || !wrapper.parentElement) continue;
-            const host = wrapper.parentElement.getBoundingClientRect(), rect = action.getBoundingClientRect();
-            const values = {position: 'absolute', top: (rect.bottom - host.top + offset) + 'px', right: (host.right - rect.right + right) + 'px', bottom: 'auto'};
-            for (const [key, value] of Object.entries(values)) if (wrapper.style[key] !== value) wrapper.style[key] = value;
+            if (!wrapper?.parentElement) return;
+            const host = wrapper.parentElement.getBoundingClientRect();
+            const values = {position:'absolute',top:(rect.bottom-host.top+offset)+'px',right:(host.right-rect.right+right)+'px',bottom:'auto'};
+            for (const [key,value] of Object.entries(values)) if (wrapper.style[key] !== value) wrapper.style[key]=value;
         }
+        positionControl('.x-custom-extras-settings-wrapper', 35, 7);
+        positionControl('#x-private-profile-anchor', 72, 7);
+        if (!alignAllSettingsButton()) positionControl('.x-profile-settings-wrapper', 8, 5);
     }
-
-
-    
-    
 
     function isNewXUi() {
         const main = document.querySelector('main');
