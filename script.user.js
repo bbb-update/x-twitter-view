@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X - Default All + Legacy Media
 // @namespace    x-profile-media-control.pub
-// @version      4.1.1
+// @version      4.1.2
 // @author       bbb
 // @description  Default profile to All, restore legacy mixed Media, add Media/Likes shortcut buttons, SPA navigation
 // @match        https://x.com/*
@@ -803,7 +803,7 @@
             '[data-x-profile-action-order="0"] button[data-testid]{margin:0!important}' +
             '[data-x-profile-action-order="2"] button{width:100%!important;min-width:0!important;min-height:32px!important;height:32px!important;padding-inline:5px!important}' +
             '[data-x-profile-action-order="2"] button span{font-size:11px!important}' +
-            '[data-x-profile-action-order="4"] .x-custom-extras-settings-wrapper{right:43px!important;translate:0 5px}';
+            '[data-x-profile-action-order="4"] .x-custom-extras-settings-wrapper, :has([data-x-compact-edit-profile]) > .x-custom-extras-settings-wrapper{right:43px!important;translate:0 5px}';
         (document.head || document.documentElement).appendChild(style);
     }
     function ensureCompactEditStyle() {
