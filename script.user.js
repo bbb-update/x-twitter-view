@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X - Default All + Legacy Media
 // @namespace    x-profile-media-control.pub
-// @version      4.1.2
+// @version      4.1.3
 // @author       bbb
 // @description  Default profile to All, restore legacy mixed Media, add Media/Likes shortcut buttons, SPA navigation
 // @match        https://x.com/*
@@ -790,11 +790,14 @@
         compactEditProfile = button;
         button?.setAttribute('data-x-compact-edit-profile','');
     }
+    const inlineProfileSettingsHost = ':is([data-x-profile-action-order="4"], :has([data-x-compact-edit-profile])):has(> .x-custom-extras-settings-wrapper):not([data-x-profile-header], [data-x-profile-header] *)';
+
     function ensureInlineProfileActionStyles() {
         if (document.getElementById('x-inline-profile-actions-style')) return;
         const style = document.createElement('style');
         style.id = 'x-inline-profile-actions-style';
         style.textContent = '[data-x-profile-action-order="0"]{display:flex!important;flex-direction:row!important;align-items:center!important;gap:5px!important}' +
+            '[data-x-profile-action-order="0"]:has([data-x-profile-action-order="2"] button[data-testid$="-follow"]){position:relative;inset-block-start:2px}' +
             '[data-x-profile-action-order="1"]{order:1!important;margin:0!important}' +
             '[data-x-profile-action-order="2"]{order:2!important;margin:0!important;width:81px!important;min-width:0!important}' +
             '[data-x-profile-action-order="3"]{order:3!important;margin:0!important}' +
@@ -803,7 +806,8 @@
             '[data-x-profile-action-order="0"] button[data-testid]{margin:0!important}' +
             '[data-x-profile-action-order="2"] button{width:100%!important;min-width:0!important;min-height:32px!important;height:32px!important;padding-inline:5px!important}' +
             '[data-x-profile-action-order="2"] button span{font-size:11px!important}' +
-            '[data-x-profile-action-order="4"] .x-custom-extras-settings-wrapper, :has([data-x-compact-edit-profile]) > .x-custom-extras-settings-wrapper{right:43px!important;translate:0 5px}';
+            inlineProfileSettingsHost + ' > .x-custom-extras-settings-wrapper{right:43px!important;translate:0 5px}' +
+            inlineProfileSettingsHost + ' > .x-profile-settings-wrapper{top:55px!important;right:15px!important}';
         (document.head || document.documentElement).appendChild(style);
     }
     function ensureCompactEditStyle() {
@@ -811,7 +815,9 @@
         const style = document.createElement('style');
         style.id = 'x-compact-edit-profile-style';
         style.textContent = '[data-x-compact-edit-profile]{display:inline-flex!important;align-items:center!important;justify-content:center!important;min-height:32px!important;height:32px!important;min-width:0!important;padding:0 10px!important;font-size:11px!important}' +
-            '[data-x-compact-edit-profile] span{font-size:11px!important}';
+            '[data-x-compact-edit-profile] span{font-size:11px!important}' +
+            '[data-x-profile-header] [data-x-compact-edit-profile]{margin-block-start:2px!important}' +
+            '[data-x-compact-edit-profile]:not([data-x-profile-header] *){position:relative;inset-block-start:2px}';
         (document.head || document.documentElement).appendChild(style);
     }
     function compactModernProfileActions() {
@@ -1380,14 +1386,6 @@
         return candidate;
     }
 
-    function modernXProfileAction(header) {
-        if (!header) return null;
-        const edit=header.querySelector('a[data-testid="editProfileButton"], a[href$="/settings/profile"]');
-        if (edit) return edit;
-        const row=header.querySelector('a[href$="/photo"]')?.parentElement;
-        return row && [...row.querySelectorAll('button')].at(-1) || null;
-    }
-
     function applyModernXStructure() {
         discoverModernTimelines();
         const main = document.querySelector('main');
@@ -1481,21 +1479,38 @@
         compactModernProfileActions();
         positionModernXShortcuts();
         const header = modernXProfileHeader();
-        const action = modernXProfileAction(header);
         const row = header?.querySelector('a[href$="/photo"]')?.parentElement;
-        if (!action || !row || !header.contains(row)) {alignAllSettingsButton();return;}
-        if (row.style.paddingBottom !== '28px') row.style.paddingBottom = '28px';
-        const rect = action.getBoundingClientRect();
-        function positionControl(selector, right, offset) {
-            const wrapper = document.querySelector(selector);
-            if (!wrapper?.parentElement) return;
-            const host = wrapper.parentElement.getBoundingClientRect();
-            const values = {position:'absolute',top:(rect.bottom-host.top+offset)+'px',right:(host.right-rect.right+right)+'px',bottom:'auto'};
-            for (const [key,value] of Object.entries(values)) if (wrapper.style[key] !== value) wrapper.style[key]=value;
+        if (!row || !header.contains(row)) {
+            const wrapper = document.querySelector('.x-profile-settings-wrapper');
+            if (!wrapper?.parentElement?.matches(inlineProfileSettingsHost)) alignAllSettingsButton();
+            return;
         }
-        positionControl('.x-custom-extras-settings-wrapper', 35, 7);
-        positionControl('#x-private-profile-anchor', 72, 7);
-        if (!alignAllSettingsButton()) positionControl('.x-profile-settings-wrapper', 8, 5);
+        if (row.style.paddingBottom !== '28px') row.style.paddingBottom = '28px';
+
+        if (!document.getElementById('x-modern-profile-settings-style')) {
+            const style = document.createElement('style');
+            style.id = 'x-modern-profile-settings-style';
+            style.textContent = '[data-x-profile-header] :is(.x-profile-settings-wrapper,.x-custom-extras-settings-wrapper,#x-private-profile-anchor)[data-x-positioned-profile-setting]' +
+                '{top:var(--x-profile-settings-top,auto)!important;right:var(--x-profile-settings-right,auto)!important}';
+            (document.head || document.documentElement).appendChild(style);
+        }
+
+        const rect = row.getBoundingClientRect();
+        const actionsBottom = rect.top + (Number.parseFloat(getComputedStyle(row).paddingTop) || 0) + 36;
+        for (const [selector, right, offset] of [
+            ['.x-custom-extras-settings-wrapper', 35, 7],
+            ['#x-private-profile-anchor', 72, 7],
+            ['.x-profile-settings-wrapper', 8, 5],
+        ]) {
+            const wrapper = header.querySelector(selector);
+            if (!wrapper?.parentElement) continue;
+            const host = wrapper.parentElement.getBoundingClientRect();
+            const top = Math.round((actionsBottom - host.top + offset) * 10) / 10 + 'px';
+            const inset = Math.round((host.right - rect.right + right) * 10) / 10 + 'px';
+            if (wrapper.style.getPropertyValue('--x-profile-settings-top') !== top) wrapper.style.setProperty('--x-profile-settings-top', top);
+            if (wrapper.style.getPropertyValue('--x-profile-settings-right') !== inset) wrapper.style.setProperty('--x-profile-settings-right', inset);
+            if (!wrapper.hasAttribute('data-x-positioned-profile-setting')) wrapper.setAttribute('data-x-positioned-profile-setting', '');
+        }
     }
 
     function isNewXUi() {
