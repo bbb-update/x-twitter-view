@@ -1402,14 +1402,41 @@
     }
 
     let photoFeed;
+    let photoFeedSession;
+    const photoFeedsByProfile = new Map();
     const pendingPhotoPages = [];
+
+    function resetPhotoFeedCache() {
+        releasePhotoCardPanel();
+        photoFeed = null;
+        photoCardReturn = null;
+        pendingPhotoPages.length = 0;
+        photoFeedsByProfile.clear();
+    }
+
+    function syncPhotoFeedSession() {
+        const session = document.cookie.match(/(?:^|;\s*)twid=([^;]+)/)?.[1] || '';
+        if (photoFeedSession !== undefined && photoFeedSession !== session) resetPhotoFeedCache();
+        photoFeedSession = session;
+    }
+
+    function getPhotoFeed(profile) {
+        const key = profile.toLowerCase();
+        const saved = photoFeedsByProfile.get(key);
+        if (saved) {
+            photoFeedsByProfile.delete(key);
+            photoFeedsByProfile.set(key,saved);
+        }
+        return saved;
+    }
     let photoCardTemplate;
     let photoCardPanel;
     let photoCardReturn;
     let photoCardRefreshQueued = false;
 
     function schedulePhotoCardRefresh() {
-        if (photoCardRefreshQueued || !photoCardTemplate || (!photoFeed?.posts.size && !pendingPhotoPages.length) ||
+        if (photoCardRefreshQueued || !photoCardTemplate ||
+            (!photoFeed?.posts.size && !photoFeedsByProfile.size && !pendingPhotoPages.length) ||
             !/\/media\/?$/.test(location.pathname) ||
             new URLSearchParams(location.search).get('filter') !== 'photo') return;
         photoCardRefreshQueued = true;
@@ -1478,9 +1505,10 @@
     }
 
     function photoFeedProfile() {
+        if (!isEnabled(userSettings.photoTabTimeline)) return '';
+        if (!photoFeed && !photoCardPanel && !/\/media\/?$/.test(location.pathname)) return '';
         const route = unifiedMediaLocation();
-        if (!isEnabled(userSettings.photoTabTimeline) ||
-            new URLSearchParams(route.search).get('filter') !== 'photo') return '';
+        if (new URLSearchParams(route.search).get('filter') !== 'photo') return '';
         return route.pathname.match(/^\/([a-z0-9_]{1,15})\/media\/?$/i)?.[1] || '';
     }
 
@@ -1518,7 +1546,11 @@
     }
 
     function appendPhotoFeedPage(profile, url, options, page, requestedCursor) {
-        if (photoFeed?.profile !== profile) photoFeed = {profile, posts:new Map(), visited:new Set()};
+        if (photoFeed?.profile !== profile) {
+            photoFeed = getPhotoFeed(profile) || {profile, posts:new Map(), visited:new Set(), emptyPages:0};
+        }
+        photoFeedsByProfile.set(profile.toLowerCase(),photoFeed);
+        if (photoFeedsByProfile.size > 3) photoFeedsByProfile.delete(photoFeedsByProfile.keys().next().value);
         if (options) photoFeed.request = {url,options};
         if (requestedCursor) photoFeed.visited.add(requestedCursor);
         for (const [id,item] of page.photos) if (!photoFeed.posts.has(id)) photoFeed.posts.set(id,item);
@@ -1526,8 +1558,25 @@
         if (!requestedCursor) schedulePhotoCardRefresh();
     }
 
+    function getPhotoFeedRequestUser(url) {
+        try {
+            const variables = new URL(url,location.href).searchParams.get('variables');
+            return String(JSON.parse(variables || '{}').userId || '');
+        } catch (_) { return ''; }
+    }
+
+    function shouldCaptureNativePhotoPage(url) {
+        if (!isEnabled(userSettings.photoTabTimeline) || !isPhotoFeedRequest(url)) return false;
+        if (!photoCardPanel || photoCardPanel.panel.hidden || !photoFeed?.request ||
+            photoCardPanel.profile !== photoFeedProfile()) return true;
+        const user = getPhotoFeedRequestUser(url);
+        return !user || user !== getPhotoFeedRequestUser(photoFeed.request.url);
+    }
+
     function acceptPhotoFeedPage(profile, url, options, json, requestedCursor) {
+        if (options && !shouldCaptureNativePhotoPage(url)) return false;
         if (!isEnabled(userSettings.photoTabTimeline)) return false;
+        syncPhotoFeedSession();
         const page = parsePhotoFeedPage(json);
         if (!page) return false;
         const current = unifiedMediaProfile();
@@ -1586,6 +1635,8 @@
         view.restoreController?.abort();
         view.renderObserver?.disconnect();
         view.observer?.disconnect();
+        if (view.onScroll) window.removeEventListener('scroll',view.onScroll);
+        cancelAnimationFrame(view.pageFrame);
         view.panel.remove();
         if (view.host.render === view.render) {
             view.host.render = view.original;
@@ -1598,6 +1649,9 @@
         const cursor = feed?.cursor;
         if (photoCardPanel !== view || feed?.profile !== photoFeedProfile() || !feed.request ||
             !cursor || feed.busy || feed.failed || feed.visited.has(cursor)) return;
+        if (feed.lastPageScroll !== undefined && window.scrollY < feed.lastPageScroll + 48) return;
+        feed.lastPageScroll = window.scrollY;
+        const previousCount = feed.posts.size;
         feed.busy = true;
         try {
             const url = new URL(feed.request.url,location.href);
@@ -1608,27 +1662,37 @@
             if (!response.ok || !acceptPhotoFeedPage(feed.profile,url.href,null,await response.json(),cursor)) feed.failed = true;
         } catch (_) { feed.failed = true; }
         finally { feed.busy = false; }
-        if (photoCardPanel === view) refreshPhotoCardPanel();
+        if (photoCardPanel !== view) return;
+        if (feed.posts.size !== previousCount) feed.emptyPages = 0;
+        else if (!feed.failed && ++feed.emptyPages <= 3) feed.lastPageScroll = undefined;
+        refreshPhotoCardPanel();
+        if (photoCardPanel === view && !view.panel.hidden && feed.lastPageScroll === undefined &&
+            feed.cursor && !feed.failed && view.sentinel.getBoundingClientRect().top < innerHeight + 450) loadPhotoFeedPage(view);
     }
 
     function refreshPhotoCardPanel() {
+        if (!isEnabled(userSettings.photoTabTimeline) && photoFeedsByProfile.size) resetPhotoFeedCache();
+        if (photoFeedsByProfile.size) syncPhotoFeedSession();
         const profile = photoFeedProfile();
+        if (profile && photoFeed?.profile.toLowerCase() !== profile.toLowerCase()) {
+            photoFeed = getPhotoFeed(profile) || null;
+        }
         const viewingPhoto = isEnabled(userSettings.photoTabTimeline) && isPhotoFeedStatus(photoFeed);
         if (viewingPhoto && photoCardReturn?.profile === photoFeed.profile) photoCardReturn.visited = true;
         if (photoCardPanel && (!photoCardPanel.grid.isConnected ||
             (!viewingPhoto && photoCardPanel.profile !== profile))) releasePhotoCardPanel();
         if (!profile) {
             rememberPhotoCardTemplate();
-            if (photoFeed && !viewingPhoto && (!isEnabled(userSettings.photoTabTimeline) ||
-                photoFeed.profile.toLowerCase() !== unifiedMediaProfile().toLowerCase())) photoFeed = null;
+            if (!viewingPhoto && photoFeed?.profile.toLowerCase() !== unifiedMediaProfile().toLowerCase()) photoFeed = null;
             if (!viewingPhoto) photoCardReturn = null;
             return false;
         }
         if (!photoCardTemplate) return false;
-        const tile = document.querySelector('[data-testid="primaryColumn"] li[id*="-profile-photo-grid-"]');
+        const tile = photoCardPanel ? null :
+            document.querySelector('[data-testid="primaryColumn"] li[id*="-profile-photo-grid-"]');
         const grid = photoCardPanel?.grid || tile?.closest('[data-testid="cellInnerDiv"]')?.parentElement;
         if (!grid?.parentElement) return false;
-        attachPendingPhotoPages(profile,grid);
+        if (!photoCardPanel) attachPendingPhotoPages(profile,grid);
         if (photoFeed?.profile !== profile || !photoFeed.posts.size) return false;
         if (!photoCardPanel) {
             const store = findNativeMentionStore(tile);
@@ -1648,7 +1712,7 @@
             sentinel.style.height = '1px';
             panel.append(cards,sentinel);
             grid.before(panel);
-            const view = {profile,grid,panel,cards,sentinel,host,store,original:host.render,portals:[],ids:new Set()};
+            const view = {profile,grid,panel,cards,sentinel,host,store,original:host.render,portals:[],ids:new Set(),feed:null,postCount:-1};
             view.render = function (...args) {
                 const result = view.original.apply(this,args);
                 return view.portals.length ? [result,...view.portals] : result;
@@ -1664,6 +1728,16 @@
             view.pendingTimer = setTimeout(() => {
                 if (view === photoCardPanel && view.panel.hidden) grid.removeAttribute('data-x-photo-card-pending');
             }, 3500);
+            view.onScroll = () => {
+                const last = photoFeed?.lastPageScroll;
+                if (view.pageFrame || view.panel.hidden || !photoFeed?.cursor || photoFeed.busy || photoFeed.failed ||
+                    (last !== undefined && window.scrollY < last + 48)) return;
+                view.pageFrame = requestAnimationFrame(() => {
+                    view.pageFrame = 0;
+                    if (view === photoCardPanel && view.sentinel.getBoundingClientRect().top < innerHeight + 450) loadPhotoFeedPage(view);
+                });
+            };
+            window.addEventListener('scroll',view.onScroll,{passive:true});
             if (typeof IntersectionObserver === 'function') {
                 view.observer = new IntersectionObserver(entries => {
                     if (entries.some(entry => entry.isIntersecting)) loadPhotoFeedPage(view);
@@ -1672,7 +1746,12 @@
             }
         }
         const view = photoCardPanel;
-        const fresh = [...photoFeed.posts].filter(([id]) => !view.ids.has(id));
+        const feedChanged = view.feed !== photoFeed || view.postCount !== photoFeed.posts.size;
+        const fresh = feedChanged ? [...photoFeed.posts].filter(([id]) => !view.ids.has(id)) : [];
+        if (feedChanged) {
+            view.feed = photoFeed;
+            view.postCount = photoFeed.posts.size;
+        }
         if (fresh.length) {
             const entries = fresh.map(([,itemContent]) => ({content:{itemContent}}));
             hydrateStandaloneOriginals({data:{user:{result:{timeline:{timeline:{instructions:[{entries}]}}}}}},profile,view.store,true);
@@ -1682,6 +1761,10 @@
                 if (!tweets[id]) continue;
                 const shell = document.createElement('div');
                 shell.dataset.xPhotoCardId = id;
+                const metrics = tweets[id].legacy || tweets[id];
+                for (const [key,value] of [['xPhotoCardQuotes',metrics.quote_count],['xPhotoCardLikes',metrics.favorite_count]]) {
+                    if (typeof value === 'number' && Number.isFinite(value)) shell.dataset[key] = String(value);
+                }
                 shell.style.borderBottom = '1px solid var(--x-border-color, #2f3336)';
                 view.cards.appendChild(shell);
                 view.ids.add(id);
@@ -1693,8 +1776,8 @@
             }
             if (view.ids.size !== previousCount) view.host.forceUpdate();
         }
-        if (!view.cards.querySelector('article[data-testid="tweet"]')) return false;
         if (view.panel.hidden) {
+            if (!view.cards.querySelector('article[data-testid="tweet"]')) return false;
             clearTimeout(view.pendingTimer);
             view.renderObserver?.disconnect();
             view.panel.hidden = false;
@@ -1702,7 +1785,8 @@
             grid.removeAttribute('data-x-photo-card-pending');
         }
         restorePhotoCardPosition(view);
-        if (view.sentinel.getBoundingClientRect().top < innerHeight + 450) loadPhotoFeedPage(view);
+        if ((feedChanged || !view.observer) && photoFeed.cursor && !photoFeed.busy && !photoFeed.failed &&
+            view.sentinel.getBoundingClientRect().top < innerHeight + 450) loadPhotoFeedPage(view);
         return true;
     }
 
@@ -8827,7 +8911,7 @@
                         : null;
 
                 const photoProfile = photoFeedProfile();
-                if (isEnabled(userSettings.photoTabTimeline) && isPhotoFeedRequest(this.__rtUrl)) {
+                if (shouldCaptureNativePhotoPage(this.__rtUrl)) {
                     this.addEventListener('load', () => {
                         try {
                             const json = this.responseType === 'json' ? this.response : JSON.parse(this.responseText);
@@ -9044,7 +9128,7 @@
                 }
 
                 const photoProfile = photoFeedProfile();
-                if (isEnabled(userSettings.photoTabTimeline) && isPhotoFeedRequest(requestUrl)) {
+                if (shouldCaptureNativePhotoPage(requestUrl)) {
                     const options = {headers:args[1]?.headers || args[0]?.headers,credentials:'same-origin'};
                     response.clone().json().then(json => acceptPhotoFeedPage(photoProfile,requestUrl,options,json)).catch(() => {});
                 }
