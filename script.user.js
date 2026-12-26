@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X - Default All + Legacy Media
 // @namespace    x-profile-media-control.pub
-// @version      4.1.4
+// @version      4.1.5
 // @author       bbb
 // @description  Default profile to All, restore legacy mixed Media, add Media/Likes shortcut buttons, SPA navigation
 // @match        https://x.com/*
@@ -6191,30 +6191,30 @@
     let tweetDetailOperationId = String(GM_getValue(
         TWEET_DETAIL_OPERATION_ID_KEY, 'dQDdKtt882nl-Km98FJGSQ'
     ) || 'dQDdKtt882nl-Km98FJGSQ');
-    
+
     const standaloneMentionIds = new Set();
-    
+
     const standaloneMentionProfiles = new Map();
     const mentionBridgeCells = new Map();
     const mentionReactEventBridgedCells = new WeakSet();
     const mentionSavedReactProps = new WeakMap();
-    
 
-    
 
-    
 
-    
 
-    
 
-    
 
-    
 
-    
 
-    
+
+
+
+
+
+
+
+
+
 
     const deletedNativeMentionIds = new Set();
 
@@ -6244,7 +6244,7 @@
         shell?.remove();
         resetNativeMentionLayout();
         layoutNativeMentionPortals();
-        
+
         return true;
     }
 
@@ -6301,7 +6301,7 @@
         const ids=Object.keys(tweets);
         if (!ids.length) return false;
         store.dispatch({type:'rweb/entities/ADD_ENTITIES',payload:{tweets,users}});
-        
+
         return true;
     }
 
@@ -6358,7 +6358,7 @@
         if (typeof api?.apiClient?.graphQL!=='function') return false;
         const state={status:'loading',userId};
         nativeStandaloneBootstrap.set(profile,state);
-        
+
         const features={};
         for(const name of nativeStandaloneFeatureNames) {
             try { features[name]=Boolean(extra?.featureSwitches?.getValue(name)); }
@@ -6369,7 +6369,7 @@
         const operation={queryId:originalsTimelineOperationId,
             operationName:'UserOriginalsTimeline',operationType:'query',
             metadata:{featureSwitches:nativeStandaloneFeatureNames,fieldToggles:['withArticlePlainText']}};
-        
+
         Promise.resolve().then(()=>api.apiClient.graphQL(operation,variables,undefined,{
             fieldToggles:{withArticlePlainText:false}
         })).then(async response=>{
@@ -6384,11 +6384,11 @@
             registerStandaloneOriginals(json,profile);
             const ids=[...standaloneMentionIds].filter(id=>standaloneMentionProfiles.get(id)===profile);
             state.candidateCount=ids.length;
-            
-            
+
+
         }).catch(error=>{
             state.status='error';
-            
+
         });
         return true;
     }
@@ -6414,7 +6414,7 @@
             standaloneRequestsByProfile.set(profile,{
                 url:String(requestUrl),init:{headers,credentials:'include'}
             });
-            
+
         }
         catch (_) {}
     }
@@ -6430,7 +6430,7 @@
                 ids.push(id);
             }
         }
-        
+
     }
 
     function recoverStandaloneCandidatesOnReplies() {
@@ -6445,10 +6445,10 @@
         }
         standaloneRecoveryRoute=profile;
         if ([...standaloneMentionProfiles.values()].includes(profile) || standaloneRecoveryByProfile.has(profile)) return;
-        
+
         const promise=fetchOriginalsTimelineForReplies(request.url,request.url,request.init,profile)
             .then(json=>{
-                
+
             }).finally(()=>standaloneRecoveryByProfile.delete(profile));
         standaloneRecoveryByProfile.set(profile,promise);
     }
@@ -6529,7 +6529,7 @@
     let nativeMentionRenderWrapper = null;
     let nativeMentionPortalList = [];
     let nativeMentionPortalSignature = '';
-    
+
 
     function getMentionFiber(element) {
         if (!element) return null;
@@ -6624,7 +6624,7 @@
                     $$typeof:tag,type:template.type,key:'native-standalone-'+id,
                     ref:null,props,_owner:null
                 });
-                
+
             }
         }
         const renderableIds=ids.filter(id=>nativeMentionElements.has(id));
@@ -6636,7 +6636,7 @@
                 fiber.memoizedProps?.namespace && fiber.memoizedProps?.data?.profile_id && !nativeMentionHost?._reactInternals?.return) host=instance;
         }
         if (!host) {
-            
+
             return;
         }
         if (nativeMentionHost && nativeMentionHost !== host) releaseNativeMentionHost();
@@ -6665,7 +6665,7 @@
             shell.style.cssText='position:absolute;top:0;left:0;right:0;width:100%;'+
                 'display:flex;flex-direction:column;opacity:1;visibility:visible;'+
                 'filter:none;content-visibility:visible;pointer-events:auto;';
-            
+
             shell.dataset.xNativeMentionPortal=id;
             shell.classList.remove('x-hidden-other-mention','x-hidden-all-reply-link');
             shell.style.visibility='';
@@ -6683,7 +6683,7 @@
             $$typeof:Symbol.for('react.portal'),key:'standalone-portal-'+id,
             children:nativeMentionElements.get(id),containerInfo:nativeMentionShells.get(id),implementation:null
         }));
-        
+
         host.forceUpdate();
     }
 
@@ -6697,8 +6697,8 @@
             const cell = link?.closest(
                 '[data-testid="cellInnerDiv"], li[data-index]'
             );
-            
-            
+
+
 
             const profileUsername =
                 standaloneMentionProfiles.get(id) || '';
@@ -6821,10 +6821,10 @@
                                             event,
                                             element
                                         ));
-                                        
+
                                     }
                                     catch (error) {
-                                        
+
                                     }
                                     return;
                                 }
@@ -6920,15 +6920,15 @@
 
                         savedCell.style.visibility = '';
 
-                        
+
                     });
                 }
             }
 
-            
 
-            
-            
+
+
+
         }
 
         layoutNativeMentionPortals();
@@ -6976,7 +6976,7 @@
         if (!/^\/[A-Za-z0-9_]{1,15}\/(?:all|with_replies)\/?$/.test(
             location.pathname
         )) {
-            
+
             return false;
         }
 
@@ -6987,11 +6987,11 @@
             );
             const allowed =
                 Boolean(variables.userId) && !variables.cursor;
-            
+
             return allowed;
         }
         catch (e) {
-            
+
             return false;
         }
     }
@@ -7440,6 +7440,47 @@
             }
             const rootItem = ownItems.get(rootId);
             if (!rootItem) continue;
+
+            const original = entries.find(entry => hasOwnOriginalRoot(entry,profileUsername));
+            const branch = original && getTimelineEntryItemContents(original).map(getTimelineItemTweet).find(tweet =>
+                tweet?.legacy?.in_reply_to_screen_name &&
+                tweet.legacy.in_reply_to_screen_name.toLowerCase() !== profileUsername);
+            const continuation = branch && entries.find(entry => {
+                if (entry === original) return false;
+                const chain = entry.content?.metadata?.conversationMetadata?.allTweetIds;
+                const posts = getTimelineEntryItemContents(entry).map(getTimelineItemTweet);
+                return Array.isArray(chain) && String(chain[0]) === rootId && posts.length > 0 &&
+                    chain.length === posts.length + 1 && posts.every((tweet,index) =>
+                        getTimelineTweetUsername(tweet) === profileUsername &&
+                        String(tweet.legacy?.in_reply_to_status_id_str || '') === String(chain[index]) &&
+                        String(tweet.rest_id || tweet.legacy?.id_str || '') === String(chain[index+1]));
+            });
+            if (continuation) {
+                const viewer = getAuthenticatedUsername().toLowerCase();
+                const target = branch.legacy.in_reply_to_screen_name.toLowerCase();
+                if (viewer && !isEnabled(userSettings.hideFollowedMentionsInAll)) loadFollowingCache(viewer);
+                if (viewer && target !== viewer && (isEnabled(userSettings.hideFollowedMentionsInAll) ||
+                    followingByUsername.get(target) === false)) {
+                    const canonical = JSON.parse(JSON.stringify(original));
+                    canonical.entryId = stableId;
+                    canonical.content.items = [rootItem,...continuation.content.items].map(item => {
+                        const copy = JSON.parse(JSON.stringify(item));
+                        const tweet = getTimelineItemTweet(copy.item.itemContent);
+                        copy.entryId = stableId + '-tweet-' + (tweet.rest_id || tweet.legacy.id_str);
+                        return copy;
+                    });
+                    canonical.content.metadata.conversationMetadata.allTweetIds =
+                        [...continuation.content.metadata.conversationMetadata.allTweetIds];
+                    getMarkedAllRootTweetIds(profileUsername,viewer).add(rootId);
+                    const hidden = getHiddenAllTweetIds(profileUsername,viewer);
+                    for (const id of canonical.content.metadata.conversationMetadata.allTweetIds) hidden.delete(String(id));
+                    replacements.set(rootId,canonical);
+                    cache.set(stableId,JSON.parse(JSON.stringify(canonical)));
+                    ownLongConversationEntriesByProfile.set(profileUsername,cache);
+                    changed = true;
+                    continue;
+                }
+            }
             const replyIds = [...ownItems.keys()].filter(id => id !== rootId).sort(compareIds);
             const selectedIds = [rootId, ...replyIds.slice(-2)];
             let template = entries[0];
@@ -7477,7 +7518,7 @@
                 ownLongConversationEntriesByProfile.set(profileUsername, cache);
             }
             if (entries.length !== 1 || JSON.stringify(entries[0]) !== JSON.stringify(canonical)) changed = true;
-            
+
         }
         const emitted = new Set();
         for (const instruction of instructions) {
@@ -7535,20 +7576,20 @@
                 return parent && !ids.has(parent);
             });
         }).map(entry => getShortThreadRoot(entry, profileUsername)))].slice(0, 4);
-        
+
         const results = await Promise.all(roots.map(async rootId => {
             try {
                 const url = buildTweetDetailUrl(requestUrl, rootId);
                 if (!url) return null;
                 const response = await RepostFetch.call(pageWindow, url, requestInit);
                 if (!response?.ok) {
-                    
+
                     return null;
                 }
                 return { rootId, profileUsername, json: await response.json() };
             }
             catch (error) {
-                
+
                 return null;
             }
         }));
@@ -7559,13 +7600,13 @@
         try {
             const response = await RepostFetch.call(pageWindow, requestUrl, requestInit);
             if (!response?.ok) {
-                
+
                 return [];
             }
             return await fetchShortOwnThreadDetails(await response.json(), requestUrl, requestInit);
         }
         catch (error) {
-            
+
             return [];
         }
     }
@@ -7612,7 +7653,7 @@
             }
         }
         const safeReplies = [...candidates.values()].filter(candidate => reachable.has(candidate.id));
-        
+
         return safeReplies.length === 1 ? safeReplies[0] : null;
     }
 
@@ -7643,7 +7684,7 @@
             presentIds.add(reply.id);
             repairedRoots.add(detail.rootId);
             changed = true;
-            
+
         }
         return changed;
     }
@@ -7696,7 +7737,7 @@
             /^\/([A-Za-z0-9_]{1,15})\/(?:all|with_replies)\/?$/
         );
         if (!match) {
-            
+
             return false;
         }
 
@@ -7706,13 +7747,13 @@
         const originalsInstructions =
             getProfileTimelineInstructions(originalsJson);
 
-        
+
 
         if (
             !repliesInstructions.length ||
             !originalsInstructions.length
         ) {
-            
+
             return false;
         }
 
@@ -7724,7 +7765,7 @@
             );
 
         if (!repliesAddEntries) {
-            
+
             return false;
         }
 
@@ -7822,7 +7863,7 @@
             }
         }
 
-        
+
 
         if (!standaloneEntries.length) return false;
 
@@ -7834,7 +7875,7 @@
 
         const targetEntries = repliesAddEntries.entries;
 
-        
+
 
         for (const standaloneEntry of standaloneEntries) {
             const standaloneTime =
@@ -7914,9 +7955,9 @@
             );
         }
 
-        
 
-        
+
+
 
         for (const entry of standaloneEntries) {
             for (const id of getTimelineEntryTweetIds(entry)) {
@@ -8621,7 +8662,7 @@
                         moduleTweetIds
                     );
 
-                    
+
 
                     for (const tweetId of moduleTweetIds) {
                         rememberedTweetIds.delete(tweetId);
@@ -8673,8 +8714,8 @@
             return value;
         }
 
-        
-        
+
+
 
         if (typeof value === 'string') {
             const cacheKey =
@@ -8693,9 +8734,6 @@
 
             try {
                 const json = JSON.parse(value);
-                if (nativePhotoTimelineLocation(unifiedMediaLocation(), unifiedMediaProfile()) && /\/UserTweets(?:\?|$)/.test(xhr.__rtUrl)) {
-                    rememberPhotoTimelineMedia(json);
-                }
                 let changed = filterAllTimelineJson(
                     json,
                     xhr.__rtUrl,
@@ -8710,7 +8748,7 @@
                     )
                 ) {
                     changed = true;
-                    
+
                 }
 
                 xhr[cacheKey] = changed
@@ -8735,7 +8773,7 @@
                     value,
                     xhr.__standaloneMentionOriginalsJson
                 );
-                
+
             }
         }
 
@@ -8800,7 +8838,7 @@
             'responseText'
         );
 
-        
+
 
         const originalRepostOpen =
             RepostXHR.prototype.open;
@@ -8811,7 +8849,7 @@
         RepostXHR.prototype.addEventListener =
             function (type, listener, options) {
                 if (isRepliesProfileTimelineRequest(this.__rtUrl)) {
-                    
+
                 }
 
                 return originalRepostAddEventListener.call(
@@ -8833,11 +8871,11 @@
                 this.__rtRequestHeaders = {};
 
                 if (isRepliesProfileTimelineRequest(url)) {
-                    
+
                 }
 
                 if (String(url || '').includes('/TweetDetail?')) {
-                    
+
                 }
 
                 rememberOriginalsTimelineOperationId(
@@ -8890,7 +8928,7 @@
                 },{once:true});
 
                 if (isRepliesProfileTimelineRequest(this.__rtUrl)) {
-                    
+
                 }
 
                 rememberStandaloneRequest(this.__rtUrl,this.__rtUrl,{
@@ -9008,7 +9046,7 @@
                         shortThreadPromise
                     ]).then(([originalsJson, shortThreadDetails]) => {
                         this.__shortOwnThreadDetails = shortThreadDetails || [];
-                        
+
                         this.__standaloneMentionOriginalsJson =
                             originalsJson;
                         originalRepostSend.apply(this, args);
@@ -9032,7 +9070,7 @@
         const originalsUrl =
             buildOriginalsTimelineUrl(requestUrl);
 
-        
+
 
         if (!originalsUrl || typeof RepostFetch !== 'function') {
             return Promise.resolve(null);
@@ -9063,14 +9101,14 @@
             originalsUrl,
             init
         ).then(response => {
-            
+
             if (!response?.ok) return null;
             return response.json().then(json=>{
                 registerStandaloneOriginals(json,requestProfile);
                 return json;
             });
         }).catch(error => {
-            
+
             return null;
         });
     }
@@ -9084,11 +9122,11 @@
                         : args[0]?.url || '';
 
                 if (isRepliesProfileTimelineRequest(requestUrl)) {
-                    
+
                 }
 
                 if (String(requestUrl).includes('/TweetDetail?')) {
-                    
+
                 }
 
                 rememberOriginalsTimelineOperationId(
@@ -9161,9 +9199,6 @@
 
                     filteredJson =
                         JSON.parse(originalText);
-                    if (nativePhotoTimelineLocation(unifiedMediaLocation(), unifiedMediaProfile()) && /\/UserTweets(?:\?|$)/.test(requestUrl)) {
-                        rememberPhotoTimelineMedia(filteredJson);
-                    }
 
                     const shortThreadDetails = shouldRepairShortOwnThreads(requestUrl)
                         ? await fetchShortOwnThreadDetails(
@@ -9217,14 +9252,14 @@
                         ) {
                             if (property === 'json') {
                                 return async function () {
-                                    
+
                                     return filteredJson;
                                 };
                             }
 
                             if (property === 'text') {
                                 return async function () {
-                                    
+
                                     return filteredText;
                                 };
                             }
